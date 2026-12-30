@@ -6,19 +6,21 @@ Enable diagnostics by setting NETWORK_VOLUME_DEBUG=true environment variable.
 """
 
 import os
+import re
 
-# Expected model types and their file extensions
-MODEL_TYPES = {
-    "checkpoints": [".safetensors", ".ckpt", ".pt", ".pth", ".bin"],
-    "clip": [".safetensors", ".pt", ".bin"],
-    "clip_vision": [".safetensors", ".pt", ".bin"],
-    "configs": [".yaml", ".json"],
-    "controlnet": [".safetensors", ".pt", ".pth", ".bin"],
-    "embeddings": [".safetensors", ".pt", ".bin"],
-    "loras": [".safetensors", ".pt"],
-    "upscale_models": [".safetensors", ".pt", ".pth"],
-    "vae": [".safetensors", ".pt", ".bin"],
-    "unet": [".safetensors", ".pt", ".bin"],
+EXTRA_MODEL_PATHS_FILE = "/comfyui/extra_model_paths.yaml"
+NETWORK_VOLUME = "/runpod-volume"
+
+# Same as supported_pt_extensions in ComfyUI's folder_paths.py
+MODEL_EXTENSIONS = {
+    ".bin",
+    ".ckpt",
+    ".pkl",
+    ".pt",
+    ".pt2",
+    ".pth",
+    ".safetensors",
+    ".sft",
 }
 
 
@@ -36,111 +38,81 @@ def run_network_volume_diagnostics():
     print("NETWORK VOLUME DIAGNOSTICS (NETWORK_VOLUME_DEBUG=true)")
     print("=" * 70)
 
-    # Check extra_model_paths.yaml
-    extra_model_paths_file = "/comfyui/extra_model_paths.yaml"
     print("\n[1] Checking extra_model_paths.yaml configuration...")
-    if os.path.isfile(extra_model_paths_file):
-        print(f"    ✓ FOUND: {extra_model_paths_file}")
-        with open(extra_model_paths_file, "r") as f:
-            content = f.read()
-            print("\n    Configuration content:")
-            for line in content.split("\n"):
-                print(f"      {line}")
+    mapping = ""
+    if os.path.isfile(EXTRA_MODEL_PATHS_FILE):
+        print(f"    ✓ FOUND: {EXTRA_MODEL_PATHS_FILE}")
+        with open(EXTRA_MODEL_PATHS_FILE, "r") as f:
+            mapping = f.read()
+        print("\n    Configuration content:")
+        for line in mapping.split("\n"):
+            print(f"      {line}")
     else:
-        print(f"    ✗ NOT FOUND: {extra_model_paths_file}")
+        print(f"    ✗ NOT FOUND: {EXTRA_MODEL_PATHS_FILE}")
         print(
             "    This file is required for ComfyUI to find models on the network volume."
         )
 
-    # Check network volume mount
-    runpod_volume = "/runpod-volume"
-    print(f"\n[2] Checking network volume mount at {runpod_volume}...")
-    if os.path.isdir(runpod_volume):
-        print(f"    ✓ MOUNTED: {runpod_volume}")
+    print(f"\n[2] Checking network volume mount at {NETWORK_VOLUME}...")
+    if os.path.isdir(NETWORK_VOLUME):
+        print(f"    ✓ MOUNTED: {NETWORK_VOLUME}")
     else:
-        print(f"    ✗ NOT MOUNTED: {runpod_volume}")
+        print(f"    ✗ NOT MOUNTED: {NETWORK_VOLUME}")
         print(
             "    Make sure you have attached a network volume to your serverless endpoint."
         )
         print("=" * 70)
         return
 
-    # Check directory structure
     print("\n[3] Checking directory structure...")
-    models_dir = os.path.join(runpod_volume, "models")
+    models_dir = os.path.join(NETWORK_VOLUME, "models")
     if os.path.isdir(models_dir):
         print(f"    ✓ FOUND: {models_dir}")
     else:
         print(f"    ✗ NOT FOUND: {models_dir}")
-        print("\n    ⚠️  PROBLEM: The 'models' directory does not exist!")
-        print("    You need to create the following structure on your network volume:")
-        print_expected_structure()
+        print("    Create it, with the folders listed in [1] that you need.")
         print("=" * 70)
         return
 
-    # List model directories and their contents
     print("\n[4] Scanning model directories...")
     found_any_models = False
 
-    for model_type, extensions in MODEL_TYPES.items():
-        model_path = os.path.join(models_dir, model_type)
-        if os.path.isdir(model_path):
-            files = []
-            try:
-                for f in os.listdir(model_path):
-                    file_path = os.path.join(model_path, f)
-                    if os.path.isfile(file_path):
-                        # Check if file has valid extension
-                        ext = os.path.splitext(f)[1].lower()
-                        if ext in extensions:
-                            size = os.path.getsize(file_path)
-                            size_str = format_size(size)
-                            files.append(f"{f} ({size_str})")
-                            found_any_models = True
-                        else:
-                            files.append(f"{f} (⚠️ ignored - invalid extension)")
-            except Exception as e:
-                print(f"    {model_type}/: Error reading directory - {e}")
-                continue
+    for folder in sorted(os.listdir(models_dir)):
+        folder_path = os.path.join(models_dir, folder)
+        if not os.path.isdir(folder_path):
+            continue
+        if not re.search(rf"(?m)\bmodels/{re.escape(folder)}/?\s*$", mapping):
+            print(f"\n    {folder}/: ⚠️ not listed in [1], ComfyUI does not read it")
+            continue
 
-            if files:
-                print(f"\n    {model_type}/:")
-                for f in files:
-                    print(f"      - {f}")
-            else:
-                print(f"\n    {model_type}/: (empty)")
-        else:
-            print(f"\n    {model_type}/: (directory not found)")
+        print(f"\n    {folder}/:")
+        is_empty = True
+        for root, _, names in os.walk(folder_path, followlinks=True):
+            for name in sorted(names):
+                is_empty = False
+                path = os.path.join(root, name)
+                label = os.path.relpath(path, folder_path)
+                if os.path.splitext(name)[1].lower() not in MODEL_EXTENSIONS:
+                    print(f"      - {label} (⚠️ not a model file extension)")
+                    continue
+                try:
+                    size = format_size(os.path.getsize(path))
+                except OSError as e:
+                    print(f"      - {label} (⚠️ {e.strerror})")
+                    continue
+                found_any_models = True
+                print(f"      - {label} ({size})")
+        if is_empty:
+            print("      (empty)")
 
-    # Summary
     print("\n[5] Summary")
     if found_any_models:
         print("    ✓ Models found on network volume!")
         print("    ComfyUI should be able to load these models.")
     else:
         print("    ⚠️  No valid model files found on network volume!")
-        print("\n    Make sure your models have the correct file extensions:")
-        print("    - Checkpoints: .safetensors, .ckpt, .pt, .pth, .bin")
-        print("    - LoRAs: .safetensors, .pt")
-        print("    - VAE: .safetensors, .pt, .bin")
-        print("    - etc.")
-
-    print_expected_structure()
+        print(f"    ComfyUI loads: {', '.join(sorted(MODEL_EXTENSIONS))}")
     print("=" * 70)
-
-
-def print_expected_structure():
-    """Print the expected directory structure for the network volume."""
-    print("\n    Expected directory structure:")
-    print("    /runpod-volume/")
-    print("    └── models/")
-    print("        ├── checkpoints/    <- Put your .safetensors/.ckpt models here")
-    print("        ├── loras/          <- Put your LoRA files here")
-    print("        ├── vae/            <- Put your VAE files here")
-    print("        ├── clip/           <- Put your CLIP models here")
-    print("        ├── controlnet/     <- Put your ControlNet models here")
-    print("        ├── embeddings/     <- Put your embedding files here")
-    print("        └── upscale_models/ <- Put your upscale models here")
 
 
 def format_size(size_bytes):
@@ -150,4 +122,3 @@ def format_size(size_bytes):
             return f"{size_bytes:.1f} {unit}"
         size_bytes /= 1024
     return f"{size_bytes:.1f} TB"
-

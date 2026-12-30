@@ -1,12 +1,12 @@
 import unittest
-from unittest.mock import patch, MagicMock, Mock
+from unittest.mock import patch, MagicMock
 import sys
 import os
 import json
 import base64
 
 # handler.py lives at the repository root; it imports network_volume as a
-# sibling module (both are ADDed to / in the Docker image), which lives in
+# sibling module (both are copied to / in the Docker image), which lives in
 # src/ in the repository — so both directories must be importable.
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(_REPO_ROOT, "src"))
@@ -51,7 +51,11 @@ def _make_object_info():
             "input": {"required": {"unet_name": [["flux1-dev.safetensors"], {}]}}
         },
         "UpscaleModelLoader": {
-            "input": {"required": {"model_name": [["4x_ultrasharp.pth"], {}]}}
+            "input": {
+                "required": {
+                    "model_name": ["COMBO", {"options": ["4x_ultrasharp.pth"]}]
+                }
+            }
         },
         "LoadImage": {
             "input": {"required": {"image": [["example.png"], {}]}}
@@ -158,7 +162,7 @@ class TestServerAndQueue(unittest.TestCase):
 
         result = handler.get_history("123")
         self.assertEqual(result, {"key": "value"})
-        mock_get.assert_called_with("http://127.0.0.1:8188/history/123", timeout=30)
+        mock_get.assert_called_with("http://127.0.0.1:8188/api/history/123", timeout=30)
 
 
 class TestUploadImages(unittest.TestCase):
@@ -284,9 +288,20 @@ class TestValidateWorkflowModels(unittest.TestCase):
         self.assertIn("missing_vae.safetensors", error)
         self.assertIn("/runpod-volume/models/vae/", error)
         self.assertIn("missing_clip.safetensors", error)
-        self.assertIn("/runpod-volume/models/clip/", error)
+        self.assertIn("/runpod-volume/models/text_encoders/", error)
         # the valid second clip must not be reported
         self.assertNotIn("'t5xxl_fp16.safetensors' not found", error)
+
+    def test_missing_model_in_v3_schema_node(self):
+        workflow = {
+            "1": {
+                "class_type": "UpscaleModelLoader",
+                "inputs": {"model_name": "missing.pth"},
+            }
+        }
+        error = self._validate(workflow)
+        self.assertIsNotNone(error)
+        self.assertIn("/runpod-volume/models/upscale_models/missing.pth", error)
 
     def test_list_placeholder_gets_specific_message(self):
         workflow = {

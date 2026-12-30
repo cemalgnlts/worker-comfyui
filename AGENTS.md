@@ -5,25 +5,28 @@
 
 ## Non-obvious constraints
 
-- **No hot-reload**: handler.py, start.sh, and network_volume.py are `ADD`ed into the Docker image at build time (to `/`). Any change requires a full `docker build` before testing with docker-compose.
+- **No hot-reload**: handler.py, start.sh, and network_volume.py are copied into the Docker image at build time (to `/`). Any change requires a full `docker build` before testing with docker-compose.
 - **Platform mismatch**: Always build with `--platform linux/amd64` for Runpod deployment. Omitting this on ARM hosts (Apple Silicon) produces images that silently fail on Runpod.
 - **No linter or formatter configured**: Follow PEP 8 by convention; there are no pre-commit hooks or CI lint checks.
-- **ComfyUI-Manager forced offline**: `start.sh` calls `comfy-manager-set-mode offline` on every boot. Custom nodes cannot be installed at runtime through the Manager UI — they must be baked into the Docker image.
-- **Network volume mount point**: Models on a network volume must match the directory structure in `src/extra_model_paths.yaml`. The volume is expected at `/runpod-volume` with a `comfyui/models/` subtree.
+- **ComfyUI-Manager is build-time only**: `comfy node install` needs the package, but `start.sh` does not pass `--enable-manager`, so ComfyUI never loads it. Custom nodes cannot be installed at runtime — they must be baked into the Docker image.
+- **No `nvidia/cuda` base image**: Those images refuse to start on hosts that report an older CUDA version than their own tag, and Runpod hosts lag behind NVIDIA's releases (13.2 in December 2026, when 13.5 was current). PyTorch's wheels bring their own CUDA libraries.
+- **Python version ceiling**: Use the newest version that ComfyUI's README recommends, not the newest one that exists. For ComfyUI 0.50.0 that is 3.14; with 3.15 it expects dependency and custom node problems.
+- **Network volume mount point**: Models on a network volume must match the directory structure in `src/extra_model_paths.yaml`. The volume is expected at `/runpod-volume` with a `models/` subtree.
 
 ## Model type detection (for workflow parsing)
 
-Node types map to model directories — this is ComfyUI domain knowledge not encoded in handler code:
+Node types map to model directories — this is ComfyUI domain knowledge, encoded as `MODEL_LOADER_NODES` in handler.py:
 
 - `UpscaleModelLoader` → `upscale_models`
 - `VAELoader` → `vae`
 - `UNETLoader`, `UnetLoaderGGUF`, `Hy3DModelLoader` → `diffusion_models`
-- `DualCLIPLoader`, `TripleCLIPLoader` → `text_encoders`
-- `LoraLoader` → `loras`
+- `CLIPLoader`, `DualCLIPLoader`, `TripleCLIPLoader` → `text_encoders`
+- `LoraLoader`, `LoraLoaderModelOnly` → `loras`
 
 ## Custom node compatibility
 
 Some custom nodes have dependency conflicts that only surface at runtime:
 
+- **No system-wide CUDA**: The image has only the CUDA and cuDNN libraries that PyTorch's wheels install into `/opt/venv`. Check this first when a node that uses onnxruntime-gpu or TensorRT falls back to the CPU or does not find `libcudnn`.
 - **ComfyUI-BrushNet**: Requires `diffusers>=0.29.0`, `accelerate>=0.29.0,<0.32.0`, and `peft>=0.7.0`. Without these exact ranges, you get silent import errors.
 - **General pattern**: When a custom node fails with import errors, check its dependency chain and pin versions in the Dockerfile with `uv pip install`.

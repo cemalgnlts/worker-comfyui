@@ -1,16 +1,16 @@
 import runpod
 from runpod.serverless.utils import rp_upload
 import json
-import urllib.request
 import urllib.parse
 import time
 import os
 import requests
 import base64
+import mimetypes
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import websocket
 import uuid
-import tempfile
 import socket
 import traceback
 import logging
@@ -24,7 +24,6 @@ from network_volume import (
 # Logging setup
 # ---------------------------------------------------------------------------
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
 
 # Time to wait between API check attempts in milliseconds
 COMFY_API_AVAILABLE_INTERVAL_MS = int(
@@ -55,9 +54,6 @@ if os.environ.get("WEBSOCKET_TRACE", "false").lower() == "true":
 
 # Host where ComfyUI is running
 COMFY_HOST = "127.0.0.1:8188"
-# Enforce a clean state after each job is done
-# see https://docs.runpod.io/docs/handler-additional-controls#refresh-worker
-REFRESH_WORKER = os.environ.get("REFRESH_WORKER", "false").lower() == "true"
 
 # ---------------------------------------------------------------------------
 # Model loader nodes — used for pre-flight validation of workflow model refs
@@ -68,7 +64,9 @@ REFRESH_WORKER = os.environ.get("REFRESH_WORKER", "false").lower() == "true"
 MODEL_LOADER_NODES = {
     "CheckpointLoaderSimple": ("checkpoints", ("ckpt_name",)),
     "LoraLoader": ("loras", ("lora_name",)),
+    "LoraLoaderModelOnly": ("loras", ("lora_name",)),
     "VAELoader": ("vae", ("vae_name",)),
+    "CLIPLoader": ("text_encoders", ("clip_name",)),
     "DualCLIPLoader": ("text_encoders", ("clip_name1", "clip_name2")),
     "TripleCLIPLoader": ("text_encoders", ("clip_name1", "clip_name2", "clip_name3")),
     "UNETLoader": ("diffusion_models", ("unet_name",)),
@@ -77,24 +75,20 @@ MODEL_LOADER_NODES = {
     "UpscaleModelLoader": ("upscale_models", ("model_name",)),
 }
 
-# Where each model type lives on the network volume (see
-# src/extra_model_paths.yaml — text encoders mount under clip/ and diffusion
-# models under unet/, their legacy ComfyUI directory names).
-MODEL_TYPE_VOLUME_DIRS = {
-    "checkpoints": "/runpod-volume/models/checkpoints/",
-    "loras": "/runpod-volume/models/loras/",
-    "vae": "/runpod-volume/models/vae/",
-    "text_encoders": "/runpod-volume/models/clip/",
-    "diffusion_models": "/runpod-volume/models/unet/",
-    "upscale_models": "/runpod-volume/models/upscale_models/",
-}
-
 # Placeholder some clients send when a UI model dropdown was never resolved
 # to a real filename.
 MODEL_LIST_PLACEHOLDER = "__list__"
 
 # Cap how many available files an error message lists before truncating
 MAX_LISTED_MODELS = 15
+
+# Creating an S3 client takes longer than uploading a small image, so all
+# uploads share one. None if S3 upload is off or a key is missing.
+S3_CLIENT = (
+    rp_upload.get_boto_client()[0] if os.environ.get("BUCKET_ENDPOINT_URL") else None
+)
+# Lifetime of the returned links in seconds (7 days, the maximum S3 allows)
+S3_LINK_EXPIRY_S = 604800
 
 # ---------------------------------------------------------------------------
 # Helper: quick reachability probe of ComfyUI HTTP endpoint (port 8188)
@@ -368,7 +362,7 @@ def upload_images(images):
 
             # POST request to upload the image
             response = requests.post(
-                f"http://{COMFY_HOST}/upload/image", files=files, timeout=30
+                f"http://{COMFY_HOST}/api/upload/image", files=files, timeout=30
             )
             response.raise_for_status()
 
@@ -410,17 +404,29 @@ def upload_images(images):
     }
 
 
-def _fetch_object_info():
+def _fetch_object_info(class_types):
     """
-    Fetch ComfyUI's /object_info (registered nodes and their input options).
+    Fetch ComfyUI's /object_info for the given node classes.
+
+    One request per class: without a class, ComfyUI builds the info of all of
+    its ~1000 nodes, which takes longer than a small job.
+
+    Args:
+        class_types (iterable): Node class names.
 
     Returns:
-        dict: The parsed /object_info payload, or None if it can't be fetched.
+        dict: Node info by class name (unregistered classes are left out), or
+              None if it can't be fetched.
     """
+    object_info = {}
     try:
-        response = requests.get(f"http://{COMFY_HOST}/object_info", timeout=10)
-        response.raise_for_status()
-        return response.json()
+        for class_type in class_types:
+            response = requests.get(
+                f"http://{COMFY_HOST}/api/object_info/{class_type}", timeout=10
+            )
+            response.raise_for_status()
+            object_info.update(response.json())
+        return object_info
     except Exception as e:
         print(f"worker-comfyui - Warning: Could not fetch /object_info: {e}")
         return None
@@ -442,13 +448,13 @@ def _loader_field_options(object_info, class_type, field):
         if not isinstance(section_inputs, dict):
             continue
         spec = section_inputs.get(field)
-        # Option-list inputs look like [["file_a", "file_b"], {...}]
-        if (
-            isinstance(spec, (list, tuple))
-            and len(spec) > 0
-            and isinstance(spec[0], list)
-        ):
-            return spec[0]
+        # Option-list inputs look like [["file_a", "file_b"], {...}], or like
+        # ["COMBO", {"options": ["file_a", "file_b"]}] for nodes with a V3 schema
+        if isinstance(spec, (list, tuple)) and len(spec) > 0:
+            if isinstance(spec[0], list):
+                return spec[0]
+            if spec[0] == "COMBO" and len(spec) > 1:
+                return spec[1].get("options")
     return None
 
 
@@ -464,7 +470,7 @@ def get_available_models():
         dict: Mapping of model type (e.g. 'checkpoints') to a sorted list of
               available filenames. Empty dict if ComfyUI can't be reached.
     """
-    object_info = _fetch_object_info()
+    object_info = _fetch_object_info(MODEL_LOADER_NODES)
     if object_info is None:
         return {}
 
@@ -494,9 +500,7 @@ def _check_model_reference(object_info, node_id, class_type, field, value, model
     Returns a problem description string, or None if the reference is fine
     (or cannot be judged from /object_info).
     """
-    volume_dir = MODEL_TYPE_VOLUME_DIRS.get(
-        model_type, f"/runpod-volume/models/{model_type}/"
-    )
+    volume_dir = f"/runpod-volume/models/{model_type}/"
 
     if value == MODEL_LIST_PLACEHOLDER:
         available = _loader_field_options(object_info, class_type, field) or []
@@ -587,7 +591,14 @@ def validate_workflow_models(workflow):
     if not isinstance(workflow, dict):
         return None
 
-    object_info = _fetch_object_info()
+    class_types = {
+        node["class_type"]
+        for node in workflow.values()
+        if isinstance(node, dict) and isinstance(node.get("class_type"), str)
+    }
+    object_info = _fetch_object_info(
+        class_types & (MODEL_LOADER_NODES.keys() | {"LoadImage"})
+    )
     if object_info is None:
         print(
             "worker-comfyui - Skipping workflow model pre-flight check "
@@ -670,7 +681,7 @@ def queue_workflow(workflow, client_id, comfy_org_api_key=None):
     # Use requests for consistency and timeout
     headers = {"Content-Type": "application/json"}
     response = requests.post(
-        f"http://{COMFY_HOST}/prompt", data=data, headers=headers, timeout=30
+        f"http://{COMFY_HOST}/api/prompt", data=data, headers=headers, timeout=30
     )
 
     # Handle validation errors with detailed information
@@ -705,22 +716,6 @@ def queue_workflow(workflow, client_id, comfy_org_api_key=None):
                     else:
                         error_details.append(f"Node {node_id}: {node_error}")
 
-            # Check if the error data itself contains validation info
-            if error_data.get("type") == "prompt_outputs_failed_validation":
-                error_message = error_data.get("message", "Workflow validation failed")
-                # For this type of error, we need to parse the validation details from logs
-                # Since ComfyUI doesn't seem to include detailed validation errors in the response
-                # Let's provide a more helpful generic message
-                available_models = get_available_models()
-                if available_models.get("checkpoints"):
-                    error_message += f"\n\nThis usually means a required model or parameter is not available."
-                    error_message += f"\nAvailable checkpoint models: {', '.join(available_models['checkpoints'])}"
-                else:
-                    error_message += "\n\nThis usually means a required model or parameter is not available."
-                    error_message += "\nNo checkpoint models appear to be available. Please check your model installation."
-
-                raise ValueError(error_message)
-
             # If we have specific validation errors, format them nicely
             if error_details:
                 detailed_message = f"{error_message}:\n" + "\n".join(
@@ -743,7 +738,7 @@ def queue_workflow(workflow, client_id, comfy_org_api_key=None):
                 # Fallback to the raw response if we can't parse specific errors
                 raise ValueError(f"{error_message}. Raw response: {response.text}")
 
-        except (json.JSONDecodeError, KeyError) as e:
+        except (json.JSONDecodeError, KeyError):
             # If we can't parse the error response, fall back to the raw text
             raise ValueError(
                 f"ComfyUI validation failed (could not parse error response): {response.text}"
@@ -765,7 +760,7 @@ def get_history(prompt_id):
         dict: The history of the prompt, containing all the processing steps and results
     """
     # Use requests for consistency and timeout
-    response = requests.get(f"http://{COMFY_HOST}/history/{prompt_id}", timeout=30)
+    response = requests.get(f"http://{COMFY_HOST}/api/history/{prompt_id}", timeout=30)
     response.raise_for_status()
     return response.json()
 
@@ -789,7 +784,7 @@ def get_image_data(filename, subfolder, image_type):
     url_values = urllib.parse.urlencode(data)
     try:
         # Use requests for consistency and timeout
-        response = requests.get(f"http://{COMFY_HOST}/view?{url_values}", timeout=60)
+        response = requests.get(f"http://{COMFY_HOST}/api/view?{url_values}", timeout=60)
         response.raise_for_status()
         print(f"worker-comfyui - Successfully fetched image data for {filename}")
         return response.content
@@ -806,6 +801,71 @@ def get_image_data(filename, subfolder, image_type):
         return None
 
 
+def _upload_to_s3(job_id, filename, data):
+    """
+    Upload an output file to S3.
+
+    Args:
+        job_id (str): The job ID, used as the folder name.
+        filename (str): The original filename, used for the extension only.
+        data (bytes): The file content.
+
+    Returns:
+        str: A presigned link to the file.
+    """
+    if S3_CLIENT is None:
+        raise RuntimeError(
+            "BUCKET_ACCESS_KEY_ID and BUCKET_SECRET_ACCESS_KEY must both be set"
+        )
+    extension = os.path.splitext(filename)[1] or ".png"
+    location = {
+        "Bucket": time.strftime("%m-%y"),
+        "Key": f"{job_id}/{uuid.uuid4().hex[:8]}{extension}",
+    }
+    content_type = mimetypes.guess_type(f"file{extension}")[0]
+    S3_CLIENT.put_object(
+        **location, Body=data, ContentType=content_type or "application/octet-stream"
+    )
+    return S3_CLIENT.generate_presigned_url(
+        "get_object", Params=location, ExpiresIn=S3_LINK_EXPIRY_S
+    )
+
+
+def _deliver_output(job_id, image_info):
+    """
+    Fetch one output file from ComfyUI and turn it into a result entry.
+
+    Args:
+        job_id (str): The job ID.
+        image_info (dict): 'filename', 'subfolder' and 'type' as reported by ComfyUI.
+
+    Returns:
+        tuple: (result entry, error message), exactly one of them is None.
+    """
+    filename = image_info["filename"]
+    data = get_image_data(
+        filename, image_info.get("subfolder", ""), image_info.get("type")
+    )
+    if not data:
+        return (
+            None,
+            f"Failed to fetch image data for {filename} from /view endpoint.",
+        )
+
+    if not os.environ.get("BUCKET_ENDPOINT_URL"):
+        encoded = base64.b64encode(data).decode("utf-8")
+        return {"filename": filename, "type": "base64", "data": encoded}, None
+
+    try:
+        s3_url = _upload_to_s3(job_id, filename, data)
+        print(f"worker-comfyui - Uploaded {filename} to S3: {s3_url}")
+        return {"filename": filename, "type": "s3_url", "data": s3_url}, None
+    except Exception as e:
+        error_msg = f"Error uploading {filename} to S3: {e}"
+        print(f"worker-comfyui - {error_msg}")
+        return None, error_msg
+
+
 def handler(job):
     """
     Handles a job using ComfyUI via websockets for status and image retrieval.
@@ -820,7 +880,10 @@ def handler(job):
     # Network Volume Diagnostics (opt-in via NETWORK_VOLUME_DEBUG=true)
     # ---------------------------------------------------------------------------
     if is_network_volume_debug_enabled():
-        run_network_volume_diagnostics()
+        try:
+            run_network_volume_diagnostics()
+        except Exception as e:
+            print(f"worker-comfyui - Network volume diagnostics failed: {e}")
 
     job_input = job["input"]
     job_id = job["id"]
@@ -904,7 +967,6 @@ def handler(job):
 
         # Wait for execution completion via WebSocket
         print(f"worker-comfyui - Waiting for workflow execution ({prompt_id})...")
-        execution_done = False
         while True:
             try:
                 out = ws.recv()
@@ -924,7 +986,6 @@ def handler(job):
                             print(
                                 f"worker-comfyui - Execution finished for prompt {prompt_id}"
                             )
-                            execution_done = True
                             break
                     elif message.get("type") == "execution_error":
                         data = message.get("data", {})
@@ -964,11 +1025,6 @@ def handler(job):
             except json.JSONDecodeError:
                 print(f"worker-comfyui - Received invalid JSON message via websocket.")
 
-        if not execution_done and not errors:
-            raise ValueError(
-                "Workflow monitoring loop exited without confirmation of completion or error."
-            )
-
         # Fetch history even if there were execution errors, some outputs might exist
         print(f"worker-comfyui - Fetching history for prompt {prompt_id}...")
         history = get_history(prompt_id)
@@ -995,94 +1051,25 @@ def handler(job):
                 errors.append(warning_msg)
 
         print(f"worker-comfyui - Processing {len(outputs)} output nodes...")
+        images = []
         for node_id, node_output in outputs.items():
-            if "images" in node_output:
-                print(
-                    f"worker-comfyui - Node {node_id} contains {len(node_output['images'])} image(s)"
-                )
-                for image_info in node_output["images"]:
-                    filename = image_info.get("filename")
-                    subfolder = image_info.get("subfolder", "")
-                    img_type = image_info.get("type")
+            for image_info in node_output.get("images", []):
+                filename = image_info.get("filename")
 
-                    # skip temp images
-                    if img_type == "temp":
-                        print(
-                            f"worker-comfyui - Skipping image {filename} because type is 'temp'"
-                        )
-                        continue
+                # skip temp images
+                if image_info.get("type") == "temp":
+                    print(
+                        f"worker-comfyui - Skipping image {filename} because type is 'temp'"
+                    )
+                    continue
 
-                    if not filename:
-                        warn_msg = f"Skipping image in node {node_id} due to missing filename: {image_info}"
-                        print(f"worker-comfyui - {warn_msg}")
-                        errors.append(warn_msg)
-                        continue
+                if not filename:
+                    warn_msg = f"Skipping image in node {node_id} due to missing filename: {image_info}"
+                    print(f"worker-comfyui - {warn_msg}")
+                    errors.append(warn_msg)
+                    continue
 
-                    image_bytes = get_image_data(filename, subfolder, img_type)
-
-                    if image_bytes:
-                        file_extension = os.path.splitext(filename)[1] or ".png"
-
-                        if os.environ.get("BUCKET_ENDPOINT_URL"):
-                            try:
-                                with tempfile.NamedTemporaryFile(
-                                    suffix=file_extension, delete=False
-                                ) as temp_file:
-                                    temp_file.write(image_bytes)
-                                    temp_file_path = temp_file.name
-                                print(
-                                    f"worker-comfyui - Wrote image bytes to temporary file: {temp_file_path}"
-                                )
-
-                                print(f"worker-comfyui - Uploading {filename} to S3...")
-                                s3_url = rp_upload.upload_image(job_id, temp_file_path)
-                                os.remove(temp_file_path)  # Clean up temp file
-                                print(
-                                    f"worker-comfyui - Uploaded {filename} to S3: {s3_url}"
-                                )
-                                # Append dictionary with filename and URL
-                                output_data.append(
-                                    {
-                                        "filename": filename,
-                                        "type": "s3_url",
-                                        "data": s3_url,
-                                    }
-                                )
-                            except Exception as e:
-                                error_msg = f"Error uploading {filename} to S3: {e}"
-                                print(f"worker-comfyui - {error_msg}")
-                                errors.append(error_msg)
-                                if "temp_file_path" in locals() and os.path.exists(
-                                    temp_file_path
-                                ):
-                                    try:
-                                        os.remove(temp_file_path)
-                                    except OSError as rm_err:
-                                        print(
-                                            f"worker-comfyui - Error removing temp file {temp_file_path}: {rm_err}"
-                                        )
-                        else:
-                            # Return as base64 string
-                            try:
-                                base64_image = base64.b64encode(image_bytes).decode(
-                                    "utf-8"
-                                )
-                                # Append dictionary with filename and base64 data
-                                output_data.append(
-                                    {
-                                        "filename": filename,
-                                        "type": "base64",
-                                        "data": base64_image,
-                                    }
-                                )
-                                print(f"worker-comfyui - Encoded {filename} as base64")
-                            except Exception as e:
-                                error_msg = f"Error encoding {filename} to base64: {e}"
-                                print(f"worker-comfyui - {error_msg}")
-                                errors.append(error_msg)
-                    else:
-                        error_msg = f"Failed to fetch image data for {filename} from /view endpoint."
-                        errors.append(error_msg)
+                images.append(image_info)
 
             # Check for other output types
             other_keys = [k for k in node_output.keys() if k != "images"]
@@ -1091,9 +1078,15 @@ def handler(job):
                     f"Node {node_id} produced unhandled output keys: {other_keys}."
                 )
                 print(f"worker-comfyui - WARNING: {warn_msg}")
-                print(
-                    f"worker-comfyui - --> If this output is useful, please consider opening an issue on GitHub to discuss adding support."
-                )
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for entry, error in pool.map(
+                lambda image_info: _deliver_output(job_id, image_info), images
+            ):
+                if entry:
+                    output_data.append(entry)
+                else:
+                    errors.append(error)
 
     except websocket.WebSocketException as e:
         print(f"worker-comfyui - WebSocket Error: {e}")

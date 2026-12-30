@@ -1,193 +1,129 @@
 # worker-comfyui
 
-> [ComfyUI](https://github.com/comfyanonymous/ComfyUI) as a serverless API on [Runpod](https://www.runpod.io/)
+Runs [ComfyUI](https://github.com/Comfy-Org/ComfyUI) workflows as a Runpod serverless endpoint: the request carries a workflow, the response carries the generated images as base64 or as S3 links.
 
-<p align="center">
-  <img src="assets/worker_sitting_in_comfy_chair.jpg" title="Worker sitting in comfy chair" />
-</p>
+This is a modified version of https://github.com/runpod-workers/worker-comfyui, modified since December 2026. Licensed under [AGPL-3.0](LICENSE).
 
-[![Runpod](https://api.runpod.io/badge/runpod-workers/worker-comfyui)](https://console.runpod.io/hub/runpod-workers/worker-comfyui)
+## Build
 
----
+```bash
+docker build --platform linux/amd64 -t worker-comfyui:dev .
+```
 
-This project allows you to run ComfyUI workflows as a serverless API endpoint on the Runpod platform. Submit workflows via API calls and receive generated images as base64 strings or S3 URLs.
+- The image contains no models. Put them on a [network volume](#models-on-a-network-volume) or [add them to the image](#custom-nodes-models-and-input-files).
+- Versions are pinned in the `Dockerfile` (Ubuntu, comfy-cli, PyTorch, `COMFYUI_VERSION`) and in `requirements.txt` (`runpod`, `requests`, `websocket-client`). The packages these depend on, such as `transformers`, are not pinned: each build takes their newest compatible version. The build starts ComfyUI once on the CPU, so it fails if one of them breaks the startup.
 
-## Table of Contents
+To deploy, push the image to a registry and create a Runpod serverless endpoint from it, with the endpoint's minimum CUDA version set to 13.0: PyTorch in the image is built for CUDA 13 and needs NVIDIA driver 580 or newer. At startup, `runpod` stops a worker that has less than 4 GB of free memory or less than 10 % free container disk.
 
-- [Quickstart](#quickstart)
-- [Available Docker Images](#available-docker-images)
-- [API Specification](#api-specification)
-- [Usage](#usage)
-- [Getting the Workflow JSON](#getting-the-workflow-json)
-- [Further Documentation](#further-documentation)
+## Run locally
 
----
+This needs an NVIDIA GPU (driver 580 or newer) and the NVIDIA Container Toolkit. Without a working GPU the container stops at startup.
 
-## Quickstart
+```bash
+docker compose up
+```
 
-1.  🐳 Choose one of the [available Docker images](#available-docker-images) for your serverless endpoint (e.g., `runpod/worker-comfyui:<version>-sd3`).
-2.  📄 Follow the [Deployment Guide](docs/deployment.md) to set up your Runpod template and endpoint.
-3.  ⚙️ Optionally configure the worker (e.g., for S3 upload) using environment variables - see the full [Configuration Guide](docs/configuration.md).
-4.  🧪 Pick an example workflow from [`test_resources/workflows/`](./test_resources/workflows/) or [get your own](#getting-the-workflow-json).
-5.  🚀 Follow the [Usage](#usage) steps below to interact with your deployed endpoint.
+- Worker API: http://localhost:8000 (opens interactive API docs). ComfyUI: http://localhost:8188.
+- Compose only starts the local `worker-comfyui:dev` image and never builds or pulls it. Build it first, and rebuild after every change to `handler.py`, `requirements.txt` or `src/`.
+- `./data/runpod-volume` is mounted as `/runpod-volume`, so put models in `./data/runpod-volume/models/`. Generated images are written to `./data/comfyui/output`.
 
-## Available Docker Images
+## API
 
-These images are available on Docker Hub under `runpod/worker-comfyui`:
+`/runsync` waits for the result. `/run` returns a job ID to poll with `GET /status/<id>`; to be notified instead, add a `webhook` URL next to `input` in the request.
 
-- **`runpod/worker-comfyui:<version>-base`**: Clean ComfyUI install with no models.
-- **`runpod/worker-comfyui:<version>-flux1-schnell`**: Includes checkpoint, text encoders, and VAE for [FLUX.1 schnell](https://huggingface.co/black-forest-labs/FLUX.1-schnell).
-- **`runpod/worker-comfyui:<version>-flux1-dev`**: Includes checkpoint, text encoders, and VAE for [FLUX.1 dev](https://huggingface.co/black-forest-labs/FLUX.1-dev).
-- **`runpod/worker-comfyui:<version>-sdxl`**: Includes checkpoint and VAEs for [Stable Diffusion XL](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0).
-- **`runpod/worker-comfyui:<version>-sd3`**: Includes checkpoint for [Stable Diffusion 3 medium](https://huggingface.co/stabilityai/stable-diffusion-3-medium).
+```bash
+curl https://api.runpod.ai/v2/<endpoint_id>/runsync \
+  -H "Authorization: Bearer <api_key>" \
+  -H "Content-Type: application/json" \
+  -d @test_input.json
+```
 
-Replace `<version>` with the current release tag, check the [releases page](https://github.com/runpod-workers/worker-comfyui/releases) for the latest version.
+Locally, send the same body to `http://localhost:8000/runsync` without the `Authorization` header. The local `/run` only stores the job; `POST /status/<id>` then runs it.
 
-## API Specification
-
-The worker exposes standard Runpod serverless endpoints (`/run`, `/runsync`, `/health`). By default, images are returned as base64 strings. You can configure the worker to upload images to an S3 bucket instead by setting specific environment variables (see [Configuration Guide](docs/configuration.md)).
-
-Use the `/runsync` endpoint for synchronous requests that wait for the job to complete and return the result directly. Use the `/run` endpoint for asynchronous requests that return immediately with a job ID; you'll need to poll the `/status` endpoint separately to get the result.
+[`test_input.json`](test_input.json) is a complete request that needs no model: it uploads a small image and returns it with inverted colors.
 
 ### Input
 
-```json
-{
-  "input": {
-    "workflow": {
-      "6": {
-        "inputs": {
-          "text": "a ball on the table",
-          "clip": ["30", 1]
-        },
-        "class_type": "CLIPTextEncode",
-        "_meta": {
-          "title": "CLIP Text Encode (Positive Prompt)"
-        }
-      }
-    },
-    "images": [
-      {
-        "name": "input_image_1.png",
-        "image": "data:image/png;base64,iVBOR..."
-      }
-    ]
-  }
-}
-```
+| Field | Required | Description |
+| --- | --- | --- |
+| `input.workflow` | yes | The workflow in API format. In ComfyUI, choose `Workflow > Export (API)` and use the content of that file. |
+| `input.images` | no | List of `{"name": "...", "image": "..."}`. `image` is base64, with or without a `data:` prefix. Each image is uploaded to ComfyUI's input folder, so a Load Image node can use its `name`. A repeated name overwrites the earlier image. |
+| `input.comfy_org_api_key` | no | Comfy.org key for API nodes. Overrides `COMFY_ORG_API_KEY`. |
 
-The following tables describe the fields within the `input` object:
-
-| Field Path                | Type   | Required | Description                                                                                                                                |
-| ------------------------- | ------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `input`                   | Object | Yes      | Top-level object containing request data.                                                                                                  |
-| `input.workflow`          | Object | Yes      | The ComfyUI workflow exported in the [required format](#getting-the-workflow-json).                                                        |
-| `input.images`            | Array  | No       | Optional array of input images. Each image is uploaded to ComfyUI's `input` directory and can be referenced by its `name` in the workflow. |
-| `input.comfy_org_api_key` | String | No       | Optional per-request Comfy.org API key for API Nodes. Overrides the `COMFY_ORG_API_KEY` environment variable if both are set.              |
-
-#### `input.images` Object
-
-Each object within the `input.images` array must contain:
-
-| Field Name | Type   | Required | Description                                                                                                                       |
-| ---------- | ------ | -------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `name`     | String | Yes      | Filename used to reference the image in the workflow (e.g., via a "Load Image" node). Must be unique within the array.            |
-| `image`    | String | Yes      | Base64 encoded string of the image. A data URI prefix (e.g., `data:image/png;base64,`) is optional and will be handled correctly. |
-
-> [!NOTE]
->
-> **Size Limits:** Runpod endpoints have request size limits (e.g., 10MB for `/run`, 20MB for `/runsync`). Large base64 input images can exceed these limits. See [Runpod Docs](https://docs.runpod.io/docs/serverless-endpoint-urls).
+- Runpod limits the request payload to 10 MB for `/run` and 20 MB for `/runsync`. Base64 input images count towards that. For large results, use S3 upload.
+- Before queueing, the worker checks the model and image files named in the workflow's most common loader nodes and reports all missing ones in a single error.
 
 ### Output
 
-> [!WARNING]
->
-> **Breaking Change in Output Format (5.0.0+)**
->
-> Versions `< 5.0.0` returned the primary image data (S3 URL or base64 string) directly within an `output.message` field.
-> Starting with `5.0.0`, the output format has changed significantly, see below
-
 ```json
 {
-  "id": "sync-uuid-string",
+  "id": "sync-...",
   "status": "COMPLETED",
-  "output": {
-    "images": [
-      {
-        "filename": "ComfyUI_00001_.png",
-        "type": "base64",
-        "data": "iVBORw0KGgoAAAANSUhEUg..."
-      }
-    ]
-  },
-  "delayTime": 123,
-  "executionTime": 4567
+  "output": { "images": [{ "filename": "ComfyUI_00001_.png", "type": "base64", "data": "iVBORw0KGgo..." }] }
 }
 ```
 
-| Field Path      | Type             | Required | Description                                                                                                 |
-| --------------- | ---------------- | -------- | ----------------------------------------------------------------------------------------------------------- |
-| `output`        | Object           | Yes      | Top-level object containing the results of the job execution.                                               |
-| `output.images` | Array of Objects | No       | Present if the workflow generated images. Contains a list of objects, each representing one output image.   |
-| `output.errors` | Array of Strings | No       | Present if non-fatal errors or warnings occurred during processing (e.g., S3 upload failure, missing data). |
+- `type` is `base64`, or `s3_url` when S3 upload is configured. `data` holds the image or the link.
+- `output.errors` lists problems that did not stop the job, such as one failed upload.
+- Only files that a node saves under its `images` output are returned. Previews and other outputs, such as audio, are skipped. If nothing is left, `output` is `{"status": "success_no_images", "images": []}`.
+- A failed job returns `{"id": "...", "status": "FAILED", "error": "..."}`. Some errors also have a `details` list, for example with the message of the node that failed. The worker sends it to Runpod as `output.details`. The local API drops it, so look in the container log.
 
-#### `output.images`
+## Environment variables
 
-Each object in the `output.images` array has the following structure:
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `SERVE_API_LOCALLY` | `false` | `true` serves the worker API on port 8000 and makes ComfyUI reachable on port 8188. `docker-compose.yml` sets it. Without it, a container started outside Runpod runs `test_input.json` once and exits. |
+| `COMFY_ORG_API_KEY` | none | Comfy.org key for API nodes, used when the request has none. |
+| `COMFY_LOG_LEVEL` | `DEBUG` | ComfyUI log level: `DEBUG`, `DETAIL`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`. |
+| `NETWORK_VOLUME_DEBUG` | `false` | `true` logs a report about the network volume for every job. |
+| `PUBLIC_KEY` | none | SSH public key. If set, an SSH server starts on port 22 (user `root`). Expose that port to reach it. |
+| `COMFY_API_AVAILABLE_INTERVAL_MS` | `50` | Pause between checks while waiting for ComfyUI to start. |
+| `COMFY_API_AVAILABLE_MAX_RETRIES` | `0` | Limit for those checks, where `0` means 500. Only used if `/tmp/comfyui.pid` is missing; `start.sh` writes that file, so normally the worker waits for as long as ComfyUI is running. |
+| `WEBSOCKET_RECONNECT_ATTEMPTS` | `5` | Reconnect attempts when the connection to ComfyUI drops during a job. |
+| `WEBSOCKET_RECONNECT_DELAY_S` | `3` | Seconds between those attempts. |
+| `WEBSOCKET_TRACE` | `false` | `true` logs every websocket frame. |
+| `BUCKET_ENDPOINT_URL` | none | Turns on S3 upload. Include the bucket name: `https://<bucket>.s3.<region>.amazonaws.com`. |
+| `BUCKET_ACCESS_KEY_ID` | none | Access key with `s3:PutObject` and, for the returned links to work, `s3:GetObject`. |
+| `BUCKET_SECRET_ACCESS_KEY` | none | Secret for that key. |
 
-| Field Name | Type   | Description                                                                                     |
-| ---------- | ------ | ----------------------------------------------------------------------------------------------- |
-| `filename` | String | The original filename assigned by ComfyUI during generation.                                    |
-| `type`     | String | Indicates the format of the data. Either `"base64"` or `"s3_url"` (if S3 upload is configured). |
-| `data`     | String | Contains either the base64 encoded image string or the S3 URL for the uploaded image file.      |
+S3 upload needs all three `BUCKET_*` variables. Images are stored as `<MM-YY>/<job id>/<random name>.<extension>`, and the returned links expire after 7 days. If a key is missing, the image stays on the container's disk and `data` is a local path that is of no use to the caller.
 
-> [!NOTE]
-> The `output.images` field provides a list of all generated images (excluding temporary ones).
->
-> - If S3 upload is **not** configured (default), `type` will be `"base64"` and `data` will contain the base64 encoded image string.
-> - If S3 upload **is** configured, `type` will be `"s3_url"` and `data` will contain the S3 URL. See the [Configuration Guide](docs/configuration.md#example-s3-response) for an S3 example response.
-> - Clients interacting with the API need to handle this list-based structure under `output.images`.
+## Models on a network volume
 
-## Usage
+Attach the volume to the endpoint, which limits its workers to the volume's data center. Workers mount it at `/runpod-volume` and read models from `/runpod-volume/models/<folder>/`. The folders have the same names as in ComfyUI's own `models` directory, for example `checkpoints`, `diffusion_models`, `text_encoders`, `vae` and `loras`. [`src/extra_model_paths.yaml`](src/extra_model_paths.yaml) lists all of them.
 
-To interact with your deployed Runpod endpoint:
+- Create only the folders you need. Custom nodes are not loaded from the volume.
+- A Pod mounts the same volume at `/workspace` by default, so copy models to `/workspace/models/` there.
+- If a model is not found, set `NETWORK_VOLUME_DEBUG=true` and send any request. The log then shows whether the volume is mounted, which files each folder holds and which folders ComfyUI does not read.
 
-1.  **Get API Key:** Generate a key in Runpod [User Settings](https://console.runpod.io/serverless/user/settings) (`API Keys` section).
-2.  **Get Endpoint ID:** Find your endpoint ID on the [Serverless Endpoints](https://console.runpod.io/serverless) page or on the `Overview` page of your endpoint.
+## Custom nodes, models and input files
 
-### Generate Image (Sync Example)
+Add them at the end of the `Dockerfile`:
 
-Send a workflow to the `/runsync` endpoint (waits for completion). Replace `<api_key>` and `<endpoint_id>`. The `-d` value should contain the [JSON input described above](#input).
+```dockerfile
+RUN comfy --workspace /comfyui node install --exit-on-fail --mode=remote comfyui-kjnodes
 
-```bash
-curl -X POST \
-  -H "Authorization: Bearer <api_key>" \
-  -H "Content-Type: application/json" \
-  -d '{"input":{"workflow":{... your workflow JSON ...}}}' \
-  https://api.runpod.ai/v2/<endpoint_id>/runsync
+RUN comfy --workspace /comfyui model download \
+    --url https://huggingface.co/latent-consistency/lcm-lora-sdxl/resolve/main/pytorch_lora_weights.safetensors \
+    --relative-path models/loras \
+    --filename lcm-lora-sdxl.safetensors
+
+COPY input/ /comfyui/input/
 ```
 
-You can also use the `/run` endpoint for asynchronous jobs and then poll the `/status` to see when the job is done. Or you [add a `webhook` into your request](https://docs.runpod.io/serverless/endpoints/send-requests#webhook-notifications) to be notified when the job is done.
+- `comfy node install` takes names from https://registry.comfy.org or Git URLs. If a node fails to import, see the compatibility notes in [AGENTS.md](AGENTS.md).
+- For a gated Hugging Face file, start the instruction with `RUN --mount=type=secret,id=HF_API_TOKEN,env=HF_API_TOKEN` and build with `--secret id=HF_API_TOKEN`. This keeps the token out of the image.
+- `COPY` needs an `input/` folder next to the `Dockerfile`. Workflows can load its files by name.
 
-Refer to [`test_input.json`](./test_input.json) for a complete input example.
+## Tests
 
-## Getting the Workflow JSON
+This needs Python 3.11 or newer.
 
-To get the correct `workflow` JSON for the API:
+```bash
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+python -m unittest discover tests/
+```
 
-1.  Open ComfyUI in your browser.
-2.  In the top navigation, select `Workflow > Export (API)`
-3.  A `workflow.json` file will be downloaded. Use the content of this file as the value for the `input.workflow` field in your API requests.
-
-## SSH Access
-
-To enable SSH access to the worker, set the `PUBLIC_KEY` environment variable to your SSH public key. The worker will start an SSH server automatically. Make sure to expose **port 22** in your Runpod template so you can connect.
-
-## Further Documentation
-
-- **[Deployment Guide](docs/deployment.md):** Detailed steps for deploying on Runpod.
-- **[Configuration Guide](docs/configuration.md):** Full list of environment variables (including S3 setup).
-- **[Customization Guide](docs/customization.md):** Adding custom models and nodes (Network Volumes, Docker builds).
-- **[Development Guide](docs/development.md):** Setting up a local environment for development & testing
-- **[CI/CD Guide](docs/ci-cd.md):** Information about the automated Docker build and publish workflows.
-- **[Acknowledgments](docs/acknowledgments.md):** Credits and thanks
+Keep the name `venv`, because that is what `.gitignore` covers. ComfyUI is mocked, so the tests need no GPU. To run one class: `python -m unittest tests.test_handler.TestValidateWorkflowModels`.

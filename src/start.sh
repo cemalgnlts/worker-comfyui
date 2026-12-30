@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Start SSH server if PUBLIC_KEY is set (enables remote access and dev-sync.sh)
+# Start SSH server if PUBLIC_KEY is set (enables remote access)
 if [ -n "$PUBLIC_KEY" ]; then
     mkdir -p ~/.ssh
     echo "$PUBLIC_KEY" > ~/.ssh/authorized_keys
@@ -17,10 +17,6 @@ if [ -n "$PUBLIC_KEY" ]; then
 
     service ssh start && echo "worker-comfyui: SSH server started" || echo "worker-comfyui: SSH server could not be started" >&2
 fi
-
-# Use libtcmalloc for better memory management
-TCMALLOC="$(ldconfig -p | grep -Po "libtcmalloc.so.\d" | head -n 1)"
-export LD_PRELOAD="${TCMALLOC}"
 
 # ---------------------------------------------------------------------------
 # GPU pre-flight check
@@ -51,13 +47,10 @@ except Exception as e:
     echo "worker-comfyui: $GPU_CHECK"
     echo "worker-comfyui: A 'no kernel image is available' error means this torch build"
     echo "worker-comfyui: lacks kernels for this GPU. Otherwise the GPU may not be"
-    echo "worker-comfyui: properly initialized — please contact RunPod support."
+    echo "worker-comfyui: properly initialized."
     exit 1
 fi
 echo "worker-comfyui: GPU available — $GPU_CHECK"
-
-# Ensure ComfyUI-Manager runs in offline network mode inside the container
-comfy-manager-set-mode offline || echo "worker-comfyui - Could not set ComfyUI-Manager network_mode" >&2
 
 echo "worker-comfyui: Starting ComfyUI"
 
@@ -72,12 +65,12 @@ if [ "$SERVE_API_LOCALLY" == "true" ]; then
     python -u /comfyui/main.py --disable-auto-launch --disable-metadata --listen --verbose "${COMFY_LOG_LEVEL}" --log-stdout &
     echo $! > "$COMFY_PID_FILE"
 
-    echo "worker-comfyui: Starting RunPod Handler"
+    echo "worker-comfyui: Starting handler"
     python -u /handler.py --rp_serve_api --rp_api_host=0.0.0.0
 else
     python -u /comfyui/main.py --disable-auto-launch --disable-metadata --verbose "${COMFY_LOG_LEVEL}" --log-stdout &
     echo $! > "$COMFY_PID_FILE"
 
-    echo "worker-comfyui: Starting RunPod Handler"
+    echo "worker-comfyui: Starting handler"
     python -u /handler.py
 fi
