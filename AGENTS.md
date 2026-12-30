@@ -5,7 +5,7 @@
 
 ## Non-obvious constraints
 
-- **No hot-reload**: handler.py, start.sh, and network_volume.py are copied into the Docker image at build time (to `/`). Any change requires a full `docker build` before testing with docker-compose.
+- **No hot-reload**: handler.py and the files in `src/` are copied into the Docker image at build time. Any change requires a full `docker build` before testing with docker-compose.
 - **Platform mismatch**: Always build with `--platform linux/amd64` for Runpod deployment. Omitting this on ARM hosts (Apple Silicon) produces images that silently fail on Runpod.
 - **No linter or formatter configured**: Follow PEP 8 by convention; there are no pre-commit hooks or CI lint checks.
 - **ComfyUI-Manager is build-time only**: `comfy node install` needs the package, but `start.sh` does not pass `--enable-manager`, so ComfyUI never loads it. Custom nodes cannot be installed at runtime — they must be baked into the Docker image.
@@ -29,4 +29,5 @@ Some custom nodes have dependency conflicts that only surface at runtime:
 
 - **No system-wide CUDA**: The image has only the CUDA and cuDNN libraries that PyTorch's wheels install into `/opt/venv`. Check this first when a node that uses onnxruntime-gpu or TensorRT falls back to the CPU or does not find `libcudnn`.
 - **ComfyUI-BrushNet**: Requires `diffusers>=0.29.0`, `accelerate>=0.29.0,<0.32.0`, and `peft>=0.7.0`. Without these exact ranges, you get silent import errors.
+- **Removed on purpose**: The Dockerfile deletes the files of `triton` (`torch.compile` and nodes such as KJNodes' PatchTritonVAE need it; restore it with `uv pip install --reinstall triton` plus the apt packages `gcc` and `python3.14-dev`), `alembic` (`--enable-assets` needs it) and the ffmpeg binary of `imageio-ffmpeg` (it falls back to the system's ffmpeg). Each one costs time at every start or space in the image.
 - **General pattern**: When a custom node fails with import errors, check its dependency chain and pin versions in the Dockerfile with `uv pip install`.

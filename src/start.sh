@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 
+# Everything before "Starting ComfyUI" delays every cold start.
+
+# ComfyUI's start reads thousands of small files one after another. Reading them
+# in parallel first saves about a second if they are not in memory yet.
+xargs -d '\n' -P 8 -n 64 cat < /startup_files.txt > /dev/null 2>&1 &
+
 # Start SSH server if PUBLIC_KEY is set (enables remote access)
-if [ -n "$PUBLIC_KEY" ]; then
+start_ssh() {
     mkdir -p ~/.ssh
     echo "$PUBLIC_KEY" > ~/.ssh/authorized_keys
     chmod 700 ~/.ssh
@@ -16,61 +22,58 @@ if [ -n "$PUBLIC_KEY" ]; then
     done
 
     service ssh start && echo "worker-comfyui: SSH server started" || echo "worker-comfyui: SSH server could not be started" >&2
+}
+if [ -n "$PUBLIC_KEY" ]; then
+    start_ssh &
 fi
 
-# ---------------------------------------------------------------------------
-# GPU pre-flight check
-# Verify that the GPU is accessible before starting ComfyUI. If PyTorch
-# cannot initialize CUDA the worker will never be able to process jobs,
-# so we fail fast with an actionable error message.
-# ---------------------------------------------------------------------------
-echo "worker-comfyui: Checking GPU availability..."
-if ! GPU_CHECK=$(python3 -c "
-import torch
-try:
-    torch.cuda.init()
-    name = torch.cuda.get_device_name(0)
-    cap = torch.cuda.get_device_capability(0)
-    # Launch a real kernel. The driver-only calls above succeed even when this
-    # PyTorch build has no compiled kernels for the GPU architecture (e.g. an
-    # older torch on a newer GPU). Without this, the worker boots, ComfyUI dies
-    # on the first GPU op, and it surfaces as the misleading 'server not
-    # reachable' error instead of a clear cause here.
-    _ = (torch.zeros(8, device='cuda') + 1).sum().item()
-    torch.cuda.synchronize()
-    print(f'OK: {name} (sm_{cap[0]}{cap[1]}), torch {torch.__version__}, cuda {torch.version.cuda}')
-except Exception as e:
-    print(f'FAIL: {e}')
-    exit(1)
-" 2>&1); then
-    echo "worker-comfyui: GPU is not available or incompatible with this PyTorch build:"
-    echo "worker-comfyui: $GPU_CHECK"
-    echo "worker-comfyui: A 'no kernel image is available' error means this torch build"
-    echo "worker-comfyui: lacks kernels for this GPU. Otherwise the GPU may not be"
-    echo "worker-comfyui: properly initialized."
-    exit 1
-fi
-echo "worker-comfyui: GPU available — $GPU_CHECK"
+# Allow operators to tweak verbosity. DEBUG also makes ComfyUI analyze its GPU
+# memory after every node.
+: "${COMFY_LOG_LEVEL:=INFO}"
 
-echo "worker-comfyui: Starting ComfyUI"
-
-# Allow operators to tweak verbosity; default is DEBUG.
-: "${COMFY_LOG_LEVEL:=DEBUG}"
-
-# PID file used by the handler to detect if ComfyUI is still running
-COMFY_PID_FILE="/tmp/comfyui.pid"
+comfy_args=(--disable-auto-launch --disable-metadata --verbose "$COMFY_LOG_LEVEL" --log-stdout)
+handler_args=()
 
 # Serve the API and don't shutdown the container
 if [ "$SERVE_API_LOCALLY" == "true" ]; then
-    python -u /comfyui/main.py --disable-auto-launch --disable-metadata --listen --verbose "${COMFY_LOG_LEVEL}" --log-stdout &
-    echo $! > "$COMFY_PID_FILE"
-
-    echo "worker-comfyui: Starting handler"
-    python -u /handler.py --rp_serve_api --rp_api_host=0.0.0.0
-else
-    python -u /comfyui/main.py --disable-auto-launch --disable-metadata --verbose "${COMFY_LOG_LEVEL}" --log-stdout &
-    echo $! > "$COMFY_PID_FILE"
-
-    echo "worker-comfyui: Starting handler"
-    python -u /handler.py
+    comfy_args+=(--listen)
+    handler_args+=(--rp_serve_api --rp_api_host=0.0.0.0)
 fi
+
+# Importing the partner nodes (paid API nodes) takes about a second
+if [ -z "$COMFY_ORG_API_KEY" ]; then
+    comfy_args+=(--disable-partner-nodes)
+fi
+
+# Runpod "cached model": the Hugging Face repository that is set on the endpoint.
+# Its folders have the same names as on a network volume, without "models/".
+cached_model="$(ls -dt /runpod-volume/huggingface-cache/hub/models--*/snapshots/*/ 2>/dev/null | head -n 1)"
+if [ -n "$cached_model" ]; then
+    if [ -d "${cached_model}split_files" ]; then
+        cached_model="${cached_model}split_files/"
+    fi
+    sed "s#models/##; s#base_path:.*#base_path: ${cached_model}#" \
+        /comfyui/extra_model_paths.yaml > /tmp/cached_model_paths.yaml
+    comfy_args+=(--extra-model-paths-config /tmp/cached_model_paths.yaml)
+
+    # A model that fits into the GPU's memory stays there, so ComfyUI does not
+    # have to keep a copy in RAM. Making it takes about 0.2 seconds per GB.
+    model_mb="$(du -sLm "$cached_model" | cut -f1)"
+    gpu_mb="$(timeout 5 nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n 1)"
+    if [ "$model_mb" -lt $((gpu_mb * 9 / 10)) ]; then
+        comfy_args+=(--fast-disk)
+    fi
+fi
+
+# Extra ComfyUI flags, separated by spaces
+read -ra extra_args <<< "$COMFY_ARGS"
+comfy_args+=("${extra_args[@]}")
+
+echo "worker-comfyui: Starting ComfyUI"
+python -u /comfyui_main.py "${comfy_args[@]}" &
+
+# PID file used by the handler to detect if ComfyUI is still running
+echo $! > /tmp/comfyui.pid
+
+echo "worker-comfyui: Starting handler"
+python -u /handler.py "${handler_args[@]}"

@@ -10,14 +10,14 @@ This is a modified version of https://github.com/runpod-workers/worker-comfyui, 
 docker build --platform linux/amd64 -t worker-comfyui:dev .
 ```
 
-- The image contains no models. Put them on a [network volume](#models-on-a-network-volume) or [add them to the image](#custom-nodes-models-and-input-files).
-- Versions are pinned in the `Dockerfile` (Ubuntu, comfy-cli, PyTorch, `COMFYUI_VERSION`) and in `requirements.txt` (`runpod`, `requests`, `websocket-client`). The packages these depend on, such as `transformers`, are not pinned: each build takes their newest compatible version. The build starts ComfyUI once on the CPU, so it fails if one of them breaks the startup.
+- The image contains no models. See [Models](#models).
+- Versions are pinned in the `Dockerfile` (Ubuntu, comfy-cli, PyTorch, `COMFYUI_VERSION`) and in `requirements.txt`. The packages these depend on, such as `transformers`, are not pinned: each build takes their newest compatible version. The build starts ComfyUI once on the CPU, so it fails if one of them breaks the startup.
 
 To deploy, push the image to a registry and create a Runpod serverless endpoint from it, with the endpoint's minimum CUDA version set to 13.0: PyTorch in the image is built for CUDA 13 and needs NVIDIA driver 580 or newer. At startup, `runpod` stops a worker that has less than 4 GB of free memory or less than 10 % free container disk.
 
 ## Run locally
 
-This needs an NVIDIA GPU (driver 580 or newer) and the NVIDIA Container Toolkit. Without a working GPU the container stops at startup.
+This needs an NVIDIA GPU (driver 580 or newer) and the NVIDIA Container Toolkit. Without a working GPU ComfyUI exits at startup and every request fails; the container log says why.
 
 ```bash
 docker compose up
@@ -48,7 +48,7 @@ Locally, send the same body to `http://localhost:8000/runsync` without the `Auth
 | --- | --- | --- |
 | `input.workflow` | yes | The workflow in API format. In ComfyUI, choose `Workflow > Export (API)` and use the content of that file. |
 | `input.images` | no | List of `{"name": "...", "image": "..."}`. `image` is base64, with or without a `data:` prefix. Each image is uploaded to ComfyUI's input folder, so a Load Image node can use its `name`. A repeated name overwrites the earlier image. |
-| `input.comfy_org_api_key` | no | Comfy.org key for API nodes. Overrides `COMFY_ORG_API_KEY`. |
+| `input.comfy_org_api_key` | no | Comfy.org key for ComfyUI's partner nodes (paid API nodes). Overrides `COMFY_ORG_API_KEY`, which must be set as well: the worker loads these nodes only if it is. |
 
 - Runpod limits the request payload to 10 MB for `/run` and 20 MB for `/runsync`. Base64 input images count towards that. For large results, use S3 upload.
 - Before queueing, the worker checks the model and image files named in the workflow's most common loader nodes and reports all missing ones in a single error.
@@ -73,8 +73,9 @@ Locally, send the same body to `http://localhost:8000/runsync` without the `Auth
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `SERVE_API_LOCALLY` | `false` | `true` serves the worker API on port 8000 and makes ComfyUI reachable on port 8188. `docker-compose.yml` sets it. Without it, a container started outside Runpod runs `test_input.json` once and exits. |
-| `COMFY_ORG_API_KEY` | none | Comfy.org key for API nodes, used when the request has none. |
-| `COMFY_LOG_LEVEL` | `DEBUG` | ComfyUI log level: `DEBUG`, `DETAIL`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`. |
+| `COMFY_ORG_API_KEY` | none | Comfy.org key for ComfyUI's partner nodes (paid API nodes), used when the request has none. Without it these nodes are not loaded, which makes a cold start about 1 second faster. |
+| `COMFY_LOG_LEVEL` | `INFO` | ComfyUI log level: `DEBUG`, `DETAIL`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`. |
+| `COMFY_ARGS` | none | Extra [ComfyUI flags](https://docs.comfy.org/development/comfyui-server/startup-flags), separated by spaces. |
 | `NETWORK_VOLUME_DEBUG` | `false` | `true` logs a report about the network volume for every job. |
 | `PUBLIC_KEY` | none | SSH public key. If set, an SSH server starts on port 22 (user `root`). Expose that port to reach it. |
 | `COMFY_API_AVAILABLE_INTERVAL_MS` | `50` | Pause between checks while waiting for ComfyUI to start. |
@@ -86,9 +87,25 @@ Locally, send the same body to `http://localhost:8000/runsync` without the `Auth
 | `BUCKET_ACCESS_KEY_ID` | none | Access key with `s3:PutObject` and, for the returned links to work, `s3:GetObject`. |
 | `BUCKET_SECRET_ACCESS_KEY` | none | Secret for that key. |
 
-S3 upload needs all three `BUCKET_*` variables. Images are stored as `<MM-YY>/<job id>/<random name>.<extension>`, and the returned links expire after 7 days. If a key is missing, the image stays on the container's disk and `data` is a local path that is of no use to the caller.
+S3 upload needs all three `BUCKET_*` variables. Images are stored as `<MM-YY>/<job id>/<random name>.<extension>`, and the returned links expire after 7 days.
 
-## Models on a network volume
+## Models
+
+On a cold start, reading the models takes much longer than everything else, so where they are stored matters most. While ComfyUI is still starting, the worker already reads the files that the first job needs into memory.
+
+### Runpod model cache (fastest)
+
+Set a Hugging Face repository as the **Model** of the endpoint. Runpod keeps it on the host's local disk and does not bill the download. ComfyUI finds the files if the repository has ComfyUI's folders at its top level or in `split_files/`:
+
+```text
+diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors
+text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors
+vae/minimax_h3_image_vae_fp16.safetensors
+```
+
+Runpod downloads the whole repository, so use one that holds only the files your workflows name. If all of it fits into the GPU's memory, the worker also starts ComfyUI with `--fast-disk`, which skips the copy of the models in RAM. In other cases, try `COMFY_ARGS=--fast-disk`: with MiniMax H3 Image (49 GB) on an RTX 4090 (24 GB), the first image took 10 seconds less and an image with a new prompt 9 seconds less.
+
+### Network volume
 
 Attach the volume to the endpoint, which limits its workers to the volume's data center. Workers mount it at `/runpod-volume` and read models from `/runpod-volume/models/<folder>/`. The folders have the same names as in ComfyUI's own `models` directory, for example `checkpoints`, `diffusion_models`, `text_encoders`, `vae` and `loras`. [`src/extra_model_paths.yaml`](src/extra_model_paths.yaml) lists all of them.
 
@@ -96,9 +113,13 @@ Attach the volume to the endpoint, which limits its workers to the volume's data
 - A Pod mounts the same volume at `/workspace` by default, so copy models to `/workspace/models/` there.
 - If a model is not found, set `NETWORK_VOLUME_DEBUG=true` and send any request. The log then shows whether the volume is mounted, which files each folder holds and which folders ComfyUI does not read.
 
+### In the image
+
+See the next section. This also reads from the host's local disk, but every host has to pull the larger image before its first start.
+
 ## Custom nodes, models and input files
 
-Add them at the end of the `Dockerfile`:
+Add them to the `Dockerfile` at the marked place. The build step after it starts ComfyUI once, which also prepares custom nodes for a fast start:
 
 ```dockerfile
 RUN comfy --workspace /comfyui node install --exit-on-fail --mode=remote comfyui-kjnodes

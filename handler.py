@@ -1,12 +1,14 @@
 import runpod
 from runpod.serverless.utils import rp_upload
 import json
+import glob
 import urllib.parse
 import time
 import os
 import requests
 import base64
 import mimetypes
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import websocket
@@ -74,6 +76,26 @@ MODEL_LOADER_NODES = {
     "Hy3DModelLoader": ("diffusion_models", ("model",)),
     "UpscaleModelLoader": ("upscale_models", ("model_name",)),
 }
+
+# Directories that contain ComfyUI model folders: the image, a network volume
+# and the Hugging Face repository in Runpod's model cache
+MODEL_ROOTS = (
+    "/comfyui/models",
+    "/runpod-volume/models",
+    "/runpod-volume/huggingface-cache/hub/models--*/snapshots/*",
+    "/runpod-volume/huggingface-cache/hub/models--*/snapshots/*/split_files",
+)
+# Order in which a workflow needs its models
+READ_AHEAD_ORDER = (
+    "checkpoints",
+    "text_encoders",
+    "diffusion_models",
+    "loras",
+    "vae",
+    "upscale_models",
+)
+# One reader with small blocks: more would keep ComfyUI's own reads waiting
+READ_AHEAD_BLOCK = 1024 * 1024
 
 # Placeholder some clients send when a UI model dropdown was never resolved
 # to a real filename.
@@ -318,6 +340,51 @@ def check_server(url, retries=0, delay=50):
             )
 
         time.sleep(delay / 1000)
+
+
+def _workflow_model_files(workflow):
+    """Return the paths of the model files a workflow names, in the order it needs them."""
+    files = []
+    for node in workflow.values() if isinstance(workflow, dict) else ():
+        if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
+            continue
+        model_type, fields = MODEL_LOADER_NODES.get(str(node.get("class_type")), ("", ()))
+        for field in fields:
+            name = node["inputs"].get(field)
+            if not isinstance(name, str):
+                continue
+            for root in MODEL_ROOTS:
+                for path in glob.glob(f"{root}/*/{glob.escape(name)}"):
+                    files.append((READ_AHEAD_ORDER.index(model_type), path))
+    return list(dict.fromkeys(path for _, path in sorted(files)))
+
+
+def read_ahead_models(workflow, stop):
+    """
+    Read the workflow's model files into the page cache until `stop` is set.
+
+    Called while ComfyUI is still starting. Its later reads then come from
+    memory instead of from the disk or the network volume.
+
+    Args:
+        workflow (dict): The workflow graph.
+        stop (threading.Event): Set as soon as ComfyUI can read the files itself.
+    """
+    started = time.monotonic()
+    buffer = bytearray(READ_AHEAD_BLOCK)
+    total = 0
+    for path in _workflow_model_files(workflow):
+        try:
+            with open(path, "rb", buffering=0) as f:
+                while not stop.is_set() and (size := f.readinto(buffer)):
+                    total += size
+        except OSError as e:
+            print(f"worker-comfyui - Reading {path} ahead failed: {e}")
+    if total:
+        print(
+            f"worker-comfyui - Read {total / 1e9:.3g} GB of models ahead "
+            f"in {time.monotonic() - started:.1f}s"
+        )
 
 
 def upload_images(images):
@@ -612,7 +679,7 @@ def validate_workflow_models(workflow):
             continue
         class_type = node.get("class_type")
         inputs = node.get("inputs")
-        if not isinstance(inputs, dict):
+        if not isinstance(inputs, dict) or not isinstance(class_type, str):
             continue
 
         if class_type in MODEL_LOADER_NODES:
@@ -645,7 +712,8 @@ def validate_workflow_models(workflow):
     message += "\n".join(f"• {problem}" for problem in problems)
     message += (
         "\n\nUpload the missing file(s) to the matching directory on your "
-        "network volume, or update the workflow to use one of the available files."
+        "network volume or in the endpoint's cached model, or update the workflow "
+        "to use one of the available files."
     )
     return message
 
@@ -885,24 +953,37 @@ def handler(job):
         except Exception as e:
             print(f"worker-comfyui - Network volume diagnostics failed: {e}")
 
-    job_input = job["input"]
-    job_id = job["id"]
-
     # Make sure that the input is valid
-    validated_data, error_message = validate_input(job_input)
+    validated_data, error_message = validate_input(job["input"])
     if error_message:
         return {"error": error_message}
 
-    # Extract validated data
+    result = _run_job(job["id"], validated_data)
+    # Without ComfyUI every later job would fail as well. This asks the server,
+    # because a crashed process still exists for a moment.
+    if "error" in result and not _comfy_server_status()["reachable"]:
+        result["refresh_worker"] = True
+    return result
+
+
+def _run_job(job_id, validated_data):
+    """Runs a validated job and returns the result of `handler`."""
     workflow = validated_data["workflow"]
     input_images = validated_data.get("images")
 
-    # Make sure that the ComfyUI HTTP API is available before proceeding
-    if not check_server(
+    # Make sure that the ComfyUI HTTP API is available before proceeding. On a
+    # cold start this takes seconds, which are used to read the models ahead.
+    stop_read_ahead = threading.Event()
+    threading.Thread(
+        target=read_ahead_models, args=(workflow, stop_read_ahead), daemon=True
+    ).start()
+    is_reachable = check_server(
         f"http://{COMFY_HOST}/",
         COMFY_API_AVAILABLE_MAX_RETRIES,
         COMFY_API_AVAILABLE_INTERVAL_MS,
-    ):
+    )
+    stop_read_ahead.set()
+    if not is_reachable:
         return {
             "error": f"ComfyUI server ({COMFY_HOST}) not reachable after multiple retries."
         }

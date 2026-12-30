@@ -2,8 +2,12 @@ import unittest
 from unittest.mock import patch, MagicMock
 import sys
 import os
+import io
 import json
 import base64
+import tempfile
+import threading
+from contextlib import redirect_stdout
 
 # handler.py lives at the repository root; it imports network_volume as a
 # sibling module (both are copied to / in the Docker image), which lives in
@@ -381,6 +385,115 @@ class TestValidateWorkflowModels(unittest.TestCase):
             self.assertIsNone(handler.validate_workflow_models(workflow))
 
 
+    @patch("handler.requests.get")
+    def test_requests_only_the_loader_classes_of_the_workflow(self, mock_get):
+        mock_get.return_value = _mock_object_info_response({})
+        handler.validate_workflow_models(
+            {
+                "1": {"class_type": "VAELoader", "inputs": {"vae_name": "a"}},
+                "2": {"class_type": "VAELoader", "inputs": {"vae_name": "b"}},
+                "3": {"class_type": "KSampler", "inputs": {}},
+                "4": {"class_type": ["malformed"], "inputs": {}},
+            }
+        )
+        mock_get.assert_called_once_with(
+            "http://127.0.0.1:8188/api/object_info/VAELoader", timeout=10
+        )
+
+
+class TestReadAhead(unittest.TestCase):
+    WORKFLOW = {
+        "1": {"class_type": "VAELoader", "inputs": {"vae_name": "vae.safetensors"}},
+        "2": {"class_type": "UNETLoader", "inputs": {"unet_name": "sub/unet.safetensors"}},
+        "3": {"class_type": "CLIPLoader", "inputs": {"clip_name": "te.safetensors"}},
+        "4": {"class_type": "CLIPLoader", "inputs": {"clip_name": "te.safetensors"}},
+        "5": {"class_type": "LoraLoader", "inputs": {"lora_name": "missing.safetensors"}},
+        "6": {"class_type": "CLIPLoader", "inputs": {"clip_name": ["7", 0]}},
+        "7": "malformed",
+    }
+
+    def setUp(self):
+        self.root = tempfile.TemporaryDirectory()
+        self.addCleanup(self.root.cleanup)
+        for name in ("vae/vae", "diffusion_models/sub/unet", "text_encoders/te"):
+            path = os.path.join(self.root.name, f"{name}.safetensors")
+            os.makedirs(os.path.dirname(path))
+            with open(path, "wb") as f:
+                f.write(b"x" * 1_000_000)
+        roots = patch("handler.MODEL_ROOTS", ("/missing", self.root.name))
+        roots.start()
+        self.addCleanup(roots.stop)
+
+    def _read_ahead(self, stop):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            handler.read_ahead_models(self.WORKFLOW, stop)
+        return out.getvalue()
+
+    def test_finds_files_in_the_order_they_are_needed(self):
+        files = handler._workflow_model_files(self.WORKFLOW)
+        self.assertEqual(
+            [os.path.relpath(path, self.root.name) for path in files],
+            [
+                "text_encoders/te.safetensors",
+                "diffusion_models/sub/unet.safetensors",
+                "vae/vae.safetensors",
+            ],
+        )
+
+    def test_reads_all_files_even_if_one_is_broken(self):
+        os.symlink("/missing", os.path.join(self.root.name, "text_encoders", "x"))
+        with patch("handler._workflow_model_files") as files:
+            files.return_value = [
+                os.path.join(self.root.name, name)
+                for name in ("text_encoders/x", "text_encoders/te.safetensors")
+            ]
+            report = self._read_ahead(threading.Event())
+        self.assertIn("text_encoders/x ahead failed", report)
+        self.assertIn("Read 0.001 GB", report)
+        self.assertIn("Read 0.003 GB", self._read_ahead(threading.Event()))
+
+    def test_reads_nothing_once_stopped(self):
+        stop = threading.Event()
+        stop.set()
+        self.assertEqual(self._read_ahead(stop), "")
+
+
+class TestDeliverOutput(unittest.TestCase):
+    IMAGE = {"filename": "out.webp", "subfolder": "", "type": "output"}
+
+    @patch("handler.get_image_data", return_value=b"data")
+    def test_base64(self, mock_data):
+        entry, error = handler._deliver_output("job", self.IMAGE)
+        self.assertIsNone(error)
+        self.assertEqual(
+            entry, {"filename": "out.webp", "type": "base64", "data": "ZGF0YQ=="}
+        )
+
+    @patch.dict(os.environ, {"BUCKET_ENDPOINT_URL": "https://b.s3.eu-west-1.amazonaws.com"})
+    @patch("handler.get_image_data", return_value=b"data")
+    def test_s3(self, mock_data):
+        client = MagicMock()
+        client.generate_presigned_url.return_value = "https://signed"
+        with patch("handler.S3_CLIENT", client):
+            entry, error = handler._deliver_output("job", self.IMAGE)
+        self.assertIsNone(error)
+        self.assertEqual(
+            entry, {"filename": "out.webp", "type": "s3_url", "data": "https://signed"}
+        )
+        upload = client.put_object.call_args.kwargs
+        self.assertRegex(upload["Key"], r"^job/[0-9a-f]{8}\.webp$")
+        self.assertEqual((upload["Body"], upload["ContentType"]), (b"data", "image/webp"))
+
+    @patch.dict(os.environ, {"BUCKET_ENDPOINT_URL": "https://b.s3.eu-west-1.amazonaws.com"})
+    @patch("handler.get_image_data", return_value=b"data")
+    def test_s3_without_keys_is_an_error(self, mock_data):
+        with patch("handler.S3_CLIENT", None):
+            entry, error = handler._deliver_output("job", self.IMAGE)
+        self.assertIsNone(entry)
+        self.assertIn("BUCKET_ACCESS_KEY_ID", error)
+
+
 class TestHandlerPreflightOrdering(unittest.TestCase):
     """The pre-flight must run before queue_workflow and not block valid jobs."""
 
@@ -406,6 +519,23 @@ class TestHandlerPreflightOrdering(unittest.TestCase):
         self.assertIn("error", result)
         self.assertIn("missing.safetensors", result["error"])
         mock_queue.assert_not_called()
+
+    @patch("handler._comfy_server_status")
+    @patch("handler._run_job")
+    def test_worker_is_replaced_only_if_comfyui_is_gone(self, mock_run_job, mock_status):
+        job = {"id": "job-3", "input": {"workflow": {}}}
+        for output, reachable, replaced in (
+            ({"error": "crashed"}, False, True),
+            ({"error": "bad node"}, True, False),
+            ({"images": []}, False, False),
+        ):
+            mock_run_job.return_value = dict(output)
+            mock_status.return_value = {"reachable": reachable}
+            self.assertEqual("refresh_worker" in handler.handler(job), replaced)
+
+        # ComfyUI may still be starting when a job is rejected for its input
+        mock_status.return_value = {"reachable": False}
+        self.assertNotIn("refresh_worker", handler.handler({"id": "x", "input": None}))
 
     @patch("handler.get_history")
     @patch("handler.queue_workflow")
