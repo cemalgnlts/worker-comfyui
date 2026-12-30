@@ -11,9 +11,17 @@ docker build --platform linux/amd64 -t worker-comfyui:dev .
 ```
 
 - The image contains no models. See [Models](#models).
-- Versions are pinned in the `Dockerfile` (Ubuntu, comfy-cli, PyTorch, `COMFYUI_VERSION`) and in `requirements.txt`. The packages these depend on, such as `transformers`, are not pinned: each build takes their newest compatible version. The build starts ComfyUI once on the CPU, so it fails if one of them breaks the startup.
+- Versions are pinned in the `Dockerfile` (Ubuntu, comfy-cli, PyTorch, `COMFYUI_VERSION`) and in `requirements.txt`. The packages these depend on, such as `transformers`, are not pinned: a build without cache takes their newest compatible version. The build starts ComfyUI once on the CPU, so it fails if one of them breaks the startup.
 
-To deploy, push the image to a registry and create a Runpod serverless endpoint from it, with the endpoint's minimum CUDA version set to 13.0: PyTorch in the image is built for CUDA 13 and needs NVIDIA driver 580 or newer. At startup, `runpod` stops a worker that has less than 4 GB of free memory or less than 10 % free container disk.
+### On GitHub
+
+Under **Actions** > **image** > **Run workflow**, GitHub runs the tests, builds the image and pushes it to `ghcr.io/<owner>/<repository>`, tagged with the run number and `latest`. Layers that did not change are reused. Select the `no-cache` option from time to time to update the packages that are not pinned.
+
+The package is private at first. Make it public in its settings on GitHub, or add a GitHub token with `read:packages` as registry credentials on Runpod.
+
+### Deploy
+
+Push the image to a registry and create a Runpod serverless endpoint from it, with the endpoint's minimum CUDA version set to 13.0: PyTorch in the image is built for CUDA 13 and needs NVIDIA driver 580 or newer. At startup, `runpod` stops a worker that has less than 4 GB of free memory or less than 10 % free container disk.
 
 ## Run locally
 

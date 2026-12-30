@@ -1,0 +1,45 @@
+name: image
+
+on:
+  workflow_dispatch:
+    inputs:
+      no-cache:
+        description: Rebuild every layer, with the newest versions of all packages that are not pinned
+        type: boolean
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Unit tests
+        run: |
+          python3 -m venv venv
+          venv/bin/pip install -r requirements.txt
+          venv/bin/python -m unittest discover tests/
+      # The image unpacks to 10 GB, and the build stores its compressed layers as well.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup
+          df -h /
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          provenance: false
+          no-cache: ${{ inputs.no-cache }}
+          # Unchanged layers keep their digest, so a host that has the previous image pulls only the rest.
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}:latest
+          cache-to: type=inline
+          tags: |
+            ghcr.io/${{ github.repository }}:latest
+            ghcr.io/${{ github.repository }}:${{ github.run_number }}
