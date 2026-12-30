@@ -90,6 +90,12 @@ COPY src/comfyui_main.py /
 RUN WRITE_STARTUP_FILES=/startup_files.txt \
     timeout 300 python /comfyui_main.py --quick-test-for-ci --cpu
 
+# At its default level, DEBUG, the runpod SDK logs every result, and with it the
+# links to the images
+ENV RUNPOD_LOG_LEVEL=INFO
+# Not every S3-compatible service accepts the checksums that boto3 adds by default
+ENV AWS_REQUEST_CHECKSUM_CALCULATION=when_required
+
 COPY --chmod=755 src/start.sh /
 COPY src/network_volume.py handler.py test_input.json /
 

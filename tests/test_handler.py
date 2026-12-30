@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from unittest.mock import patch, MagicMock
 import sys
@@ -7,7 +8,11 @@ import json
 import base64
 import tempfile
 import threading
+import time
 from contextlib import redirect_stdout
+
+import websocket
+from botocore.awsrequest import AWSResponse
 
 # handler.py lives at the repository root; it imports network_volume as a
 # sibling module (both are copied to / in the Docker image), which lives in
@@ -460,24 +465,23 @@ class TestReadAhead(unittest.TestCase):
 
 
 class TestDeliverOutput(unittest.TestCase):
-    IMAGE = {"filename": "out.webp", "subfolder": "", "type": "output"}
-
-    @patch("handler.get_image_data", return_value=b"data")
-    def test_base64(self, mock_data):
-        entry, error = handler._deliver_output("job", self.IMAGE)
+    def test_base64(self):
+        entry, error = handler._deliver_output("job", "out.webp", b"data")
         self.assertIsNone(error)
         self.assertEqual(
             entry, {"filename": "out.webp", "type": "base64", "data": "ZGF0YQ=="}
         )
 
     @patch.dict(os.environ, {"BUCKET_ENDPOINT_URL": "https://b.s3.eu-west-1.amazonaws.com"})
-    @patch("handler.get_image_data", return_value=b"data")
-    def test_s3(self, mock_data):
+    def test_s3(self):
         client = MagicMock()
         client.generate_presigned_url.return_value = "https://signed"
-        with patch("handler.S3_CLIENT", client):
-            entry, error = handler._deliver_output("job", self.IMAGE)
+        log = io.StringIO()
+        with patch("handler.S3_CLIENT", client), redirect_stdout(log):
+            entry, error = handler._deliver_output("job", "out.webp", b"data")
         self.assertIsNone(error)
+        self.assertIn("Uploaded out.webp", log.getvalue())
+        self.assertNotIn("https://signed", log.getvalue())
         self.assertEqual(
             entry, {"filename": "out.webp", "type": "s3_url", "data": "https://signed"}
         )
@@ -486,12 +490,102 @@ class TestDeliverOutput(unittest.TestCase):
         self.assertEqual((upload["Body"], upload["ContentType"]), (b"data", "image/webp"))
 
     @patch.dict(os.environ, {"BUCKET_ENDPOINT_URL": "https://b.s3.eu-west-1.amazonaws.com"})
-    @patch("handler.get_image_data", return_value=b"data")
-    def test_s3_without_keys_is_an_error(self, mock_data):
+    def test_s3_without_keys_is_an_error(self):
         with patch("handler.S3_CLIENT", None):
-            entry, error = handler._deliver_output("job", self.IMAGE)
+            entry, error = handler._deliver_output("job", "out.webp", b"data")
         self.assertIsNone(entry)
         self.assertIn("BUCKET_ACCESS_KEY_ID", error)
+
+
+    @patch.dict(
+        os.environ,
+        {
+            "BUCKET_ENDPOINT_URL": "https://bucket.account.r2.cloudflarestorage.com",
+            "BUCKET_ACCESS_KEY_ID": "x",
+            "BUCKET_SECRET_ACCESS_KEY": "x",
+        },
+    )
+    def test_s3_upload_is_one_request_without_a_go_ahead(self):
+        sent = []
+
+        def answer(request, **kwargs):
+            sent.append(request)
+            return AWSResponse(request.url, 200, {}, MagicMock(stream=lambda: iter(())))
+
+        client = handler._create_s3_client()
+        client.meta.events.register("before-send.s3", answer)
+        with patch("handler.S3_CLIENT", client):
+            link = handler._upload_to_s3("job", "out.png", b"data")
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn("Expect", sent[0].headers)
+        folder = f"https://bucket.account.r2.cloudflarestorage.com/{time.strftime('%m-%y')}/job/"
+        self.assertTrue(sent[0].url.startswith(folder))
+        self.assertTrue(link.startswith(folder))
+
+
+class TestConcurrentHandler(unittest.TestCase):
+    def test_next_job_runs_while_the_last_result_is_delivered(self):
+        running, started, both_started = [], [], threading.Event()
+
+        def run_workflow(data, stopped):
+            running.append(data)
+            self.assertEqual(len(running), 1)
+            started.append(data)
+            if len(started) == 2:
+                both_started.set()
+            time.sleep(0.01)
+            running.pop()
+            return {"files": [(data["workflow"], b"data")], "errors": []}
+
+        def deliver(job_id, filename, data):
+            self.assertTrue(both_started.wait(5))
+            return {"filename": filename}, None
+
+        async def run_jobs():
+            return await asyncio.gather(
+                *(
+                    handler.concurrent_handler({"id": name, "input": {"workflow": name}})
+                    for name in ("a", "b")
+                )
+            )
+
+        with patch("handler._run_workflow", run_workflow), patch(
+            "handler._deliver_output", deliver
+        ):
+            results = asyncio.run(run_jobs())
+        self.assertEqual(
+            [result["images"] for result in results], [[{"filename": "a"}], [{"filename": "b"}]]
+        )
+
+    def test_stopped_jobs_give_way_to_the_next_one(self):
+        started, first_started = [], threading.Event()
+
+        def run_workflow(data, stopped):
+            started.append(data["workflow"])
+            if data["workflow"] == "running":
+                first_started.set()
+                self.assertTrue(stopped.wait(5))
+            return {"files": [(data["workflow"], b"data")], "errors": []}
+
+        def job(name):
+            return handler.concurrent_handler({"id": name, "input": {"workflow": name}})
+
+        async def run_jobs():
+            running = asyncio.create_task(job("running"))
+            await asyncio.to_thread(first_started.wait, 5)
+            waiting = asyncio.create_task(job("waiting"))
+            await asyncio.sleep(0.05)
+            waiting.cancel()
+            running.cancel()
+            await asyncio.gather(running, waiting, return_exceptions=True)
+            await job("next")
+
+        with patch("handler._run_workflow", run_workflow), patch(
+            "handler._deliver_output", return_value=({}, None)
+        ) as deliver:
+            asyncio.run(run_jobs())
+        self.assertEqual(started, ["running", "next"])
+        deliver.assert_called_once_with("next", "next", b"data")
 
 
 class TestHandlerPreflightOrdering(unittest.TestCase):
@@ -521,21 +615,50 @@ class TestHandlerPreflightOrdering(unittest.TestCase):
         mock_queue.assert_not_called()
 
     @patch("handler._comfy_server_status")
-    @patch("handler._run_job")
-    def test_worker_is_replaced_only_if_comfyui_is_gone(self, mock_run_job, mock_status):
+    @patch("handler._run_workflow")
+    def test_worker_is_replaced_only_if_comfyui_is_gone(self, mock_run, mock_status):
         job = {"id": "job-3", "input": {"workflow": {}}}
         for output, reachable, replaced in (
             ({"error": "crashed"}, False, True),
             ({"error": "bad node"}, True, False),
-            ({"images": []}, False, False),
+            ({"files": [], "errors": ["Failed to fetch"]}, False, True),
+            ({"files": [], "errors": []}, False, False),
         ):
-            mock_run_job.return_value = dict(output)
+            mock_run.return_value = output
             mock_status.return_value = {"reachable": reachable}
             self.assertEqual("refresh_worker" in handler.handler(job), replaced)
 
         # ComfyUI may still be starting when a job is rejected for its input
         mock_status.return_value = {"reachable": False}
         self.assertNotIn("refresh_worker", handler.handler({"id": "x", "input": None}))
+
+    @patch("handler.requests.post")
+    @patch("handler.get_history", return_value={"abc": {"outputs": {}}})
+    @patch("handler.queue_workflow", return_value={"prompt_id": "abc"})
+    @patch("handler.websocket.WebSocket")
+    @patch("handler.validate_workflow_models", return_value=None)
+    @patch("handler.check_server", return_value=True)
+    def test_stopped_job_is_interrupted_in_comfyui(
+        self, mock_check, mock_preflight, mock_ws_cls, mock_queue, mock_history, mock_post
+    ):
+        stopped = threading.Event()
+
+        def receive():
+            if not stopped.is_set():
+                stopped.set()
+                raise websocket.WebSocketTimeoutException
+            mock_post.assert_called_once()
+            return json.dumps(
+                {"type": "executing", "data": {"node": None, "prompt_id": "abc"}}
+            )
+
+        mock_ws_cls.return_value.recv = receive
+        handler._run_workflow({"workflow": {}}, stopped)
+        mock_post.assert_called_once_with(
+            f"http://{handler.COMFY_HOST}/api/interrupt",
+            json={"prompt_id": "abc"},
+            timeout=30,
+        )
 
     @patch("handler.get_history")
     @patch("handler.queue_workflow")

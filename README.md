@@ -76,6 +76,7 @@ Locally, send the same body to `http://localhost:8000/runsync` without the `Auth
 | `COMFY_ORG_API_KEY` | none | Comfy.org key for ComfyUI's partner nodes (paid API nodes), used when the request has none. Without it these nodes are not loaded, which makes a cold start about 1 second faster. |
 | `COMFY_LOG_LEVEL` | `INFO` | ComfyUI log level: `DEBUG`, `DETAIL`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`. |
 | `COMFY_ARGS` | none | Extra [ComfyUI flags](https://docs.comfy.org/development/comfyui-server/startup-flags), separated by spaces. |
+| `JOBS_PER_WORKER` | `1` | Jobs a worker takes at the same time. ComfyUI still runs one at a time, but with `3` the next one starts while the last result is uploading, which saves the upload time plus about 0.5 seconds per job. This only helps while jobs are queued and is meant for jobs that take seconds: a job that waits in a worker cannot move to a free one, the wait counts towards its execution timeout, and if ComfyUI crashes, all jobs in the worker fail. |
 | `NETWORK_VOLUME_DEBUG` | `false` | `true` logs a report about the network volume for every job. |
 | `PUBLIC_KEY` | none | SSH public key. If set, an SSH server starts on port 22 (user `root`). Expose that port to reach it. |
 | `COMFY_API_AVAILABLE_INTERVAL_MS` | `50` | Pause between checks while waiting for ComfyUI to start. |
@@ -83,11 +84,14 @@ Locally, send the same body to `http://localhost:8000/runsync` without the `Auth
 | `WEBSOCKET_RECONNECT_ATTEMPTS` | `5` | Reconnect attempts when the connection to ComfyUI drops during a job. |
 | `WEBSOCKET_RECONNECT_DELAY_S` | `3` | Seconds between those attempts. |
 | `WEBSOCKET_TRACE` | `false` | `true` logs every websocket frame. |
-| `BUCKET_ENDPOINT_URL` | none | Turns on S3 upload. Include the bucket name: `https://<bucket>.s3.<region>.amazonaws.com`. |
+| `RUNPOD_LOG_LEVEL` | `INFO` | Log level of the `runpod` SDK: `DEBUG`, `INFO`, `WARN` or `ERROR`. `DEBUG` logs every result, including the links to the images. |
+| `BUCKET_ENDPOINT_URL` | none | Turns on S3 upload. Include the bucket name: `https://<bucket>.<account_id>.r2.cloudflarestorage.com` for Cloudflare R2, `https://<bucket>.s3.<region>.amazonaws.com` for Amazon S3. |
 | `BUCKET_ACCESS_KEY_ID` | none | Access key with `s3:PutObject` and, for the returned links to work, `s3:GetObject`. |
 | `BUCKET_SECRET_ACCESS_KEY` | none | Secret for that key. |
 
-S3 upload needs all three `BUCKET_*` variables. Images are stored as `<MM-YY>/<job id>/<random name>.<extension>`, and the returned links expire after 7 days.
+S3 upload needs all three `BUCKET_*` variables. Images are stored as `<MM-YY>/<job id>/<random name>.<extension>`, and the returned links expire after 7 days. The log shows the size and duration of each upload, but not the link.
+
+The GPU is billed during the upload, so keep the bucket close to the workers. With R2, turn on [Local Uploads](https://developers.cloudflare.com/r2/buckets/local-uploads/) in the bucket's settings if they are in different regions. It is free, and in Cloudflare's test, uploads from North America to a bucket in Asia-Pacific took 0.5 instead of 2 seconds. Buckets with a jurisdiction, such as the EU, do not support it.
 
 ## Models
 

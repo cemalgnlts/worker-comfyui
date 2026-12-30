@@ -1,5 +1,6 @@
 import runpod
 from runpod.serverless.utils import rp_upload
+import asyncio
 import json
 import glob
 import urllib.parse
@@ -57,6 +58,12 @@ if os.environ.get("WEBSOCKET_TRACE", "false").lower() == "true":
 # Host where ComfyUI is running
 COMFY_HOST = "127.0.0.1:8188"
 
+# Number of jobs the worker takes at the same time
+JOBS_PER_WORKER = int(os.environ.get("JOBS_PER_WORKER", 1))
+# ComfyUI still gets one job at a time, because the input and output files of two
+# jobs can have the same name. The others wait here or upload their results.
+COMFY_LOCK = threading.Lock()
+
 # ---------------------------------------------------------------------------
 # Model loader nodes — used for pre-flight validation of workflow model refs
 # ---------------------------------------------------------------------------
@@ -104,11 +111,24 @@ MODEL_LIST_PLACEHOLDER = "__list__"
 # Cap how many available files an error message lists before truncating
 MAX_LISTED_MODELS = 15
 
+
+def _create_s3_client():
+    """Return an S3 client, or None if S3 upload is off or a key is missing."""
+    if not os.environ.get("BUCKET_ENDPOINT_URL"):
+        return None
+    client = rp_upload.get_boto_client()[0]
+    if client:
+        from botocore.handlers import add_expect_header
+
+        # With this header, boto3 waits for the server's go-ahead before it sends
+        # the file, which costs an extra round trip per upload
+        client.meta.events.unregister("before-call.s3", add_expect_header)
+    return client
+
+
 # Creating an S3 client takes longer than uploading a small image, so all
-# uploads share one. None if S3 upload is off or a key is missing.
-S3_CLIENT = (
-    rp_upload.get_boto_client()[0] if os.environ.get("BUCKET_ENDPOINT_URL") else None
-)
+# uploads share one
+S3_CLIENT = _create_s3_client()
 # Lifetime of the returned links in seconds (7 days, the maximum S3 allows)
 S3_LINK_EXPIRY_S = 604800
 
@@ -899,34 +919,40 @@ def _upload_to_s3(job_id, filename, data):
     )
 
 
-def _deliver_output(job_id, image_info):
+def _open_s3_connection():
+    """Connect to the bucket ahead of the upload, while ComfyUI is working."""
+    try:
+        S3_CLIENT.head_bucket(Bucket=time.strftime("%m-%y"))
+    except Exception:
+        # Expected: the month is a folder in the bucket, so the answer is an
+        # error. The connection stays open for the upload.
+        pass
+
+
+def _deliver_output(job_id, filename, data):
     """
-    Fetch one output file from ComfyUI and turn it into a result entry.
+    Turn one output file into a result entry.
 
     Args:
         job_id (str): The job ID.
-        image_info (dict): 'filename', 'subfolder' and 'type' as reported by ComfyUI.
+        filename (str): The filename as reported by ComfyUI.
+        data (bytes): The file content.
 
     Returns:
         tuple: (result entry, error message), exactly one of them is None.
     """
-    filename = image_info["filename"]
-    data = get_image_data(
-        filename, image_info.get("subfolder", ""), image_info.get("type")
-    )
-    if not data:
-        return (
-            None,
-            f"Failed to fetch image data for {filename} from /view endpoint.",
-        )
-
     if not os.environ.get("BUCKET_ENDPOINT_URL"):
         encoded = base64.b64encode(data).decode("utf-8")
         return {"filename": filename, "type": "base64", "data": encoded}, None
 
     try:
+        started = time.monotonic()
         s3_url = _upload_to_s3(job_id, filename, data)
-        print(f"worker-comfyui - Uploaded {filename} to S3: {s3_url}")
+        # Without the link: whoever has it can open the file
+        print(
+            f"worker-comfyui - Uploaded {filename} to S3: {len(data) / 1e6:.2f} MB "
+            f"in {time.monotonic() - started:.2f}s"
+        )
         return {"filename": filename, "type": "s3_url", "data": s3_url}, None
     except Exception as e:
         error_msg = f"Error uploading {filename} to S3: {e}"
@@ -934,12 +960,13 @@ def _deliver_output(job_id, image_info):
         return None, error_msg
 
 
-def handler(job):
+def handler(job, stopped=None):
     """
     Handles a job using ComfyUI via websockets for status and image retrieval.
 
     Args:
         job (dict): A dictionary containing job details and input parameters.
+        stopped (threading.Event): Set when the job was cancelled or has timed out.
 
     Returns:
         dict: A dictionary containing either an error message or a success status with generated images.
@@ -958,16 +985,68 @@ def handler(job):
     if error_message:
         return {"error": error_message}
 
-    result = _run_job(job["id"], validated_data)
-    # Without ComfyUI every later job would fail as well. This asks the server,
-    # because a crashed process still exists for a moment.
-    if "error" in result and not _comfy_server_status()["reachable"]:
+    stopped = stopped or threading.Event()
+    with COMFY_LOCK:
+        if stopped.is_set():
+            return {}
+        result = _run_workflow(validated_data, stopped)
+        # Without ComfyUI every later job would fail as well. This asks the server,
+        # because a crashed process still exists for a moment.
+        has_errors = "error" in result or result["errors"]
+        refresh_worker = has_errors and not _comfy_server_status()["reachable"]
+
+    if "error" not in result and not stopped.is_set():
+        result = _deliver_outputs(job["id"], **result)
+    if refresh_worker:
         result["refresh_worker"] = True
     return result
 
 
-def _run_job(job_id, validated_data):
-    """Runs a validated job and returns the result of `handler`."""
+def _deliver_outputs(job_id, files, errors):
+    """Builds the result of a job from its output files and the errors so far."""
+    output_data = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for entry, error in pool.map(
+            lambda file: _deliver_output(job_id, *file), files
+        ):
+            if entry:
+                output_data.append(entry)
+            else:
+                errors.append(error)
+
+    final_result = {}
+
+    if output_data:
+        final_result["images"] = output_data
+
+    if errors:
+        final_result["errors"] = errors
+        print(f"worker-comfyui - Job completed with errors/warnings: {errors}")
+
+    if not output_data and errors:
+        print(f"worker-comfyui - Job failed with no output images.")
+        return {
+            "error": "Job processing failed",
+            "details": errors,
+        }
+    elif not output_data and not errors:
+        print(
+            f"worker-comfyui - Job completed successfully, but the workflow produced no images."
+        )
+        final_result["status"] = "success_no_images"
+        final_result["images"] = []
+
+    print(f"worker-comfyui - Job completed. Returning {len(output_data)} image(s).")
+    return final_result
+
+
+def _run_workflow(validated_data, stopped):
+    """
+    Runs the workflow in ComfyUI.
+
+    Returns:
+        dict: 'files' as (filename, content) and 'errors' that did not stop the job, or 'error'.
+    """
     workflow = validated_data["workflow"]
     input_images = validated_data.get("images")
 
@@ -1010,7 +1089,6 @@ def _run_job(job_id, validated_data):
     ws = None
     client_id = str(uuid.uuid4())
     prompt_id = None
-    output_data = []
     errors = []
 
     try:
@@ -1019,6 +1097,9 @@ def _run_job(job_id, validated_data):
         print(f"worker-comfyui - Connecting to websocket: {ws_url}")
         ws = websocket.WebSocket()
         ws.connect(ws_url, timeout=10)
+        # Short, because ComfyUI sends nothing during a long node and a stopped job
+        # should be noticed there as well
+        ws.settimeout(1)
         print(f"worker-comfyui - Websocket connected")
 
         # Queue the workflow
@@ -1046,9 +1127,21 @@ def _run_job(job_id, validated_data):
             else:
                 raise ValueError(f"Unexpected error queuing workflow: {e}")
 
+        if S3_CLIENT:
+            threading.Thread(target=_open_s3_connection, daemon=True).start()
+
         # Wait for execution completion via WebSocket
         print(f"worker-comfyui - Waiting for workflow execution ({prompt_id})...")
+        interrupted = False
         while True:
+            if stopped.is_set() and not interrupted:
+                # ComfyUI reports the end of an interrupted prompt like any other
+                interrupted = True
+                requests.post(
+                    f"http://{COMFY_HOST}/api/interrupt",
+                    json={"prompt_id": prompt_id},
+                    timeout=30,
+                )
             try:
                 out = ws.recv()
                 if isinstance(out, str):
@@ -1080,7 +1173,6 @@ def _run_job(job_id, validated_data):
                 else:
                     continue
             except websocket.WebSocketTimeoutException:
-                print(f"worker-comfyui - Websocket receive timed out. Still waiting...")
                 continue
             except websocket.WebSocketConnectionClosedException as closed_err:
                 try:
@@ -1132,7 +1224,7 @@ def _run_job(job_id, validated_data):
                 errors.append(warning_msg)
 
         print(f"worker-comfyui - Processing {len(outputs)} output nodes...")
-        images = []
+        files = []
         for node_id, node_output in outputs.items():
             for image_info in node_output.get("images", []):
                 filename = image_info.get("filename")
@@ -1150,7 +1242,16 @@ def _run_job(job_id, validated_data):
                     errors.append(warn_msg)
                     continue
 
-                images.append(image_info)
+                # Fetched before the next job starts, which may overwrite the file
+                data = get_image_data(
+                    filename, image_info.get("subfolder", ""), image_info.get("type")
+                )
+                if data:
+                    files.append((filename, data))
+                else:
+                    errors.append(
+                        f"Failed to fetch image data for {filename} from /view endpoint."
+                    )
 
             # Check for other output types
             other_keys = [k for k in node_output.keys() if k != "images"]
@@ -1160,14 +1261,7 @@ def _run_job(job_id, validated_data):
                 )
                 print(f"worker-comfyui - WARNING: {warn_msg}")
 
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            for entry, error in pool.map(
-                lambda image_info: _deliver_output(job_id, image_info), images
-            ):
-                if entry:
-                    output_data.append(entry)
-                else:
-                    errors.append(error)
+        return {"files": files, "errors": errors}
 
     except websocket.WebSocketException as e:
         print(f"worker-comfyui - WebSocket Error: {e}")
@@ -1190,32 +1284,24 @@ def _run_job(job_id, validated_data):
             print(f"worker-comfyui - Closing websocket connection.")
             ws.close()
 
-    final_result = {}
 
-    if output_data:
-        final_result["images"] = output_data
-
-    if errors:
-        final_result["errors"] = errors
-        print(f"worker-comfyui - Job completed with errors/warnings: {errors}")
-
-    if not output_data and errors:
-        print(f"worker-comfyui - Job failed with no output images.")
-        return {
-            "error": "Job processing failed",
-            "details": errors,
-        }
-    elif not output_data and not errors:
-        print(
-            f"worker-comfyui - Job completed successfully, but the workflow produced no images."
-        )
-        final_result["status"] = "success_no_images"
-        final_result["images"] = []
-
-    print(f"worker-comfyui - Job completed. Returning {len(output_data)} image(s).")
-    return final_result
+async def concurrent_handler(job):
+    """Runs `handler` in a thread, so that the SDK can take further jobs meanwhile."""
+    stopped = threading.Event()
+    try:
+        return await asyncio.to_thread(handler, job, stopped)
+    except asyncio.CancelledError:
+        # This does not end the thread, so tell it to stop
+        stopped.set()
+        raise
 
 
 if __name__ == "__main__":
     print("worker-comfyui - Starting handler...")
-    runpod.serverless.start({"handler": handler})
+    config = {"handler": handler}
+    if JOBS_PER_WORKER > 1:
+        config = {
+            "handler": concurrent_handler,
+            "concurrency_modifier": lambda _: JOBS_PER_WORKER,
+        }
+    runpod.serverless.start(config)
