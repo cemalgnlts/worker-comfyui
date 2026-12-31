@@ -11,7 +11,7 @@ docker build --platform linux/amd64 -t worker-comfyui:dev .
 ```
 
 - The image contains no models. See [Models](#models).
-- Versions are pinned in the `Dockerfile` (Ubuntu, comfy-cli, PyTorch, `COMFYUI_VERSION`) and in `requirements.txt`. The packages these depend on, such as `transformers`, are not pinned: a build without cache takes their newest compatible version. The build starts ComfyUI once on the CPU, so it fails if one of them breaks the startup.
+- Versions are pinned in the `Dockerfile` (Ubuntu, comfy-cli, PyTorch, `COMFYUI_VERSION`) and in `requirements.txt`. The packages these depend on, such as `transformers`, are not pinned: a build without cache takes their newest compatible version. The build starts ComfyUI once on the CPU, so it fails if one of them breaks the startup or if a node cannot be imported.
 
 ### On GitHub
 

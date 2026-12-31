@@ -85,10 +85,13 @@ COPY src/comfyui_main.py /
 
 # Start ComfyUI once, on the CPU, so that a dependency that breaks its startup
 # fails the build instead of surfacing as "server not reachable" on a worker.
+# A node that cannot be imported fails it as well, because ComfyUI only logs that.
 # This also stores the bytecode of everything it imports, and the list of files
 # that start.sh reads ahead.
 RUN WRITE_STARTUP_FILES=/startup_files.txt \
-    timeout 300 python /comfyui_main.py --quick-test-for-ci --cpu
+    timeout 300 python /comfyui_main.py --quick-test-for-ci --cpu > /tmp/startup.log 2>&1; \
+    result=$?; cat /tmp/startup.log; \
+    ! grep "IMPORT FAILED" /tmp/startup.log && rm /tmp/startup.log && exit $result
 
 # At its default level, DEBUG, the runpod SDK logs every result, and with it the
 # links to the images
