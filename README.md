@@ -56,8 +56,16 @@ Locally, send the same body to `http://localhost:8000/runsync` without the `Auth
 | --- | --- | --- |
 | `input.workflow` | yes | The workflow in API format. In ComfyUI, choose `Workflow > Export (API)` and use the content of that file. |
 | `input.images` | no | List of `{"name": "...", "image": "..."}`. `image` is base64, with or without a `data:` prefix. Each image is uploaded to ComfyUI's input folder, so a Load Image node can use its `name`. A repeated name overwrites the earlier image. |
+| `input.outputPath` | no | Where S3 upload stores the image, below `BUCKET_ENDPOINT_URL` and without the extension, for example `user-42/workflow-7/run-123`. At least two parts of letters, digits, `-`, `_` and `.`. If the workflow returns several images, they get `_1`, `_2` and so on. A file that already exists there is overwritten. |
 | `input.comfy_org_api_key` | no | Comfy.org key for ComfyUI's partner nodes (paid API nodes). Overrides `COMFY_ORG_API_KEY`, which must be set as well: the worker loads these nodes only if it is. |
 
+- With `outputPath`, a client knows where the image will be before the job runs, and still finds it if a webhook gets lost:
+
+  ```json
+  { "input": { "outputPath": "user-42/workflow-7/run-123", "workflow": { } } }
+  ```
+
+- On a platform without the `input` wrapper, the request body is what `input` holds here: `{ "outputPath": "...", "workflow": { } }`. Pass it to `handler.py` as `handler({"id": job_id, "input": body})`.
 - Runpod limits the request payload to 10 MB for `/run` and 20 MB for `/runsync`. Base64 input images count towards that. For large results, use S3 upload.
 - Before queueing, the worker checks the model and image files named in the workflow's most common loader nodes and reports all missing ones in a single error.
 
@@ -98,7 +106,7 @@ Locally, send the same body to `http://localhost:8000/runsync` without the `Auth
 | `BUCKET_ACCESS_KEY_ID` | none | Access key with `s3:PutObject` and, for the returned links to work, `s3:GetObject`. |
 | `BUCKET_SECRET_ACCESS_KEY` | none | Secret for that key. |
 
-S3 upload needs all three `BUCKET_*` variables. Images are stored as `<MM-YY>/<job id>/<random name>.<extension>`, and the returned links expire after 7 days. The log shows the size and duration of each upload, but not the link.
+S3 upload needs all three `BUCKET_*` variables. Images are stored at the request's `outputPath`, or else as `<MM-YY>/<job id>/<random name>.<extension>`, and the returned links expire after 7 days. The log shows the size and duration of each upload, but not the link.
 
 The GPU is billed during the upload, so keep the bucket close to the workers. With R2, turn on [Local Uploads](https://developers.cloudflare.com/r2/buckets/local-uploads/) in the bucket's settings if they are in different regions. It is free, and in Cloudflare's test, uploads from North America to a bucket in Asia-Pacific took 0.5 instead of 2 seconds. Buckets with a jurisdiction, such as the EU, do not support it.
 

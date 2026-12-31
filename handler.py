@@ -9,6 +9,7 @@ import os
 import requests
 import base64
 import mimetypes
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
@@ -131,6 +132,11 @@ def _create_s3_client():
 S3_CLIENT = _create_s3_client()
 # Lifetime of the returned links in seconds (7 days, the maximum S3 allows)
 S3_LINK_EXPIRY_S = 604800
+
+# At least two segments: boto3 takes the first one as the bucket name, although it
+# is a folder here, and allows only these characters in it
+OUTPUT_PATH_PATTERN = re.compile(r"[\w-][\w.-]*(/[\w-][\w.-]*)+", re.ASCII)
+MAX_OUTPUT_PATH_LENGTH = 255
 
 # ---------------------------------------------------------------------------
 # Helper: quick reachability probe of ComfyUI HTTP endpoint (port 8188)
@@ -258,6 +264,18 @@ def validate_input(job_input):
                 "'images' must be a list of objects with 'name' and 'image' keys",
             )
 
+    output_path = job_input.get("outputPath")
+    if output_path is not None and not (
+        isinstance(output_path, str)
+        and len(output_path) <= MAX_OUTPUT_PATH_LENGTH
+        and OUTPUT_PATH_PATTERN.fullmatch(output_path)
+    ):
+        return (
+            None,
+            "'outputPath' must look like 'user-1/run-2': at least two parts of letters, "
+            f"digits, '-', '_' and '.', and at most {MAX_OUTPUT_PATH_LENGTH} characters",
+        )
+
     # Optional: API key for Comfy.org API Nodes, passed per-request
     comfy_org_api_key = job_input.get("comfy_org_api_key")
 
@@ -265,6 +283,7 @@ def validate_input(job_input):
     return {
         "workflow": workflow,
         "images": images,
+        "output_path": output_path,
         "comfy_org_api_key": comfy_org_api_key,
     }, None
 
@@ -889,13 +908,34 @@ def get_image_data(filename, subfolder, image_type):
         return None
 
 
-def _upload_to_s3(job_id, filename, data):
+def _output_paths(job_id, output_path, filenames):
+    """
+    Return the path at which S3 upload stores each output file.
+
+    Args:
+        job_id (str): The job ID, used as the folder name if there is no output_path.
+        output_path (str): 'outputPath' of the request, or None.
+        filenames (list): The filenames as reported by ComfyUI.
+    """
+    paths = []
+    for number, filename in enumerate(filenames, 1):
+        extension = os.path.splitext(filename)[1] or ".png"
+        if output_path is None:
+            path = f"{time.strftime('%m-%y')}/{job_id}/{uuid.uuid4().hex[:8]}"
+        else:
+            path = output_path.removesuffix(extension)
+            if len(filenames) > 1:
+                path += f"_{number}"
+        paths.append(path + extension)
+    return paths
+
+
+def _upload_to_s3(path, data):
     """
     Upload an output file to S3.
 
     Args:
-        job_id (str): The job ID, used as the folder name.
-        filename (str): The original filename, used for the extension only.
+        path (str): The path below BUCKET_ENDPOINT_URL, with the extension.
         data (bytes): The file content.
 
     Returns:
@@ -905,12 +945,9 @@ def _upload_to_s3(job_id, filename, data):
         raise RuntimeError(
             "BUCKET_ACCESS_KEY_ID and BUCKET_SECRET_ACCESS_KEY must both be set"
         )
-    extension = os.path.splitext(filename)[1] or ".png"
-    location = {
-        "Bucket": time.strftime("%m-%y"),
-        "Key": f"{job_id}/{uuid.uuid4().hex[:8]}{extension}",
-    }
-    content_type = mimetypes.guess_type(f"file{extension}")[0]
+    bucket, key = path.split("/", 1)
+    location = {"Bucket": bucket, "Key": key}
+    content_type = mimetypes.guess_type(path)[0]
     S3_CLIENT.put_object(
         **location, Body=data, ContentType=content_type or "application/octet-stream"
     )
@@ -929,12 +966,12 @@ def _open_s3_connection():
         pass
 
 
-def _deliver_output(job_id, filename, data):
+def _deliver_output(path, filename, data):
     """
     Turn one output file into a result entry.
 
     Args:
-        job_id (str): The job ID.
+        path (str): Where S3 upload stores the file.
         filename (str): The filename as reported by ComfyUI.
         data (bytes): The file content.
 
@@ -947,7 +984,7 @@ def _deliver_output(job_id, filename, data):
 
     try:
         started = time.monotonic()
-        s3_url = _upload_to_s3(job_id, filename, data)
+        s3_url = _upload_to_s3(path, data)
         # Without the link: whoever has it can open the file
         print(
             f"worker-comfyui - Uploaded {filename} to S3: {len(data) / 1e6:.2f} MB "
@@ -996,18 +1033,19 @@ def handler(job, stopped=None):
         refresh_worker = has_errors and not _comfy_server_status()["reachable"]
 
     if "error" not in result and not stopped.is_set():
-        result = _deliver_outputs(job["id"], **result)
+        result = _deliver_outputs(job["id"], validated_data["output_path"], **result)
     if refresh_worker:
         result["refresh_worker"] = True
     return result
 
 
-def _deliver_outputs(job_id, files, errors):
+def _deliver_outputs(job_id, output_path, files, errors):
     """Builds the result of a job from its output files and the errors so far."""
+    paths = _output_paths(job_id, output_path, [filename for filename, _ in files])
     output_data = []
     with ThreadPoolExecutor(max_workers=8) as pool:
         for entry, error in pool.map(
-            lambda file: _deliver_output(job_id, *file), files
+            lambda path, file: _deliver_output(path, *file), paths, files
         ):
             if entry:
                 output_data.append(entry)
