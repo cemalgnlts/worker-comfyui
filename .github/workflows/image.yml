@@ -9,7 +9,7 @@ on:
 
 jobs:
   build:
-    runs-on: beam-2vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
