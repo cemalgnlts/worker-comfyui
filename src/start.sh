@@ -56,13 +56,9 @@ if [ -n "$cached_model" ]; then
         /comfyui/extra_model_paths.yaml > /tmp/cached_model_paths.yaml
     comfy_args+=(--extra-model-paths-config /tmp/cached_model_paths.yaml)
 
-    # A model that fits into the GPU's memory stays there, so ComfyUI does not
-    # have to keep a copy in RAM. Making it takes about 0.2 seconds per GB.
-    model_mb="$(du -sLm "$cached_model" | cut -f1)"
-    gpu_mb="$(timeout 5 nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n 1)"
-    if [ "$model_mb" -lt $((gpu_mb * 9 / 10)) ]; then
-        comfy_args+=(--fast-disk)
-    fi
+    # The cache is on the host's local disk. Reading from there again is faster
+    # than keeping a copy of the models in RAM.
+    comfy_args+=(--fast-disk)
 fi
 
 # Extra ComfyUI flags, separated by spaces

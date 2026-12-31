@@ -115,7 +115,7 @@ text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors
 vae/minimax_h3_image_vae_fp16.safetensors
 ```
 
-Runpod downloads the whole repository, so use one that holds only the files your workflows name. If all of it fits into the GPU's memory, the worker also starts ComfyUI with `--fast-disk`, which skips the copy of the models in RAM. In other cases, try `COMFY_ARGS=--fast-disk`: with MiniMax H3 Image (49 GB) on an RTX 4090 (24 GB), the first image took 10 seconds less and an image with a new prompt 9 seconds less.
+Runpod downloads the whole repository, so use one that holds only the files your workflows name. With a cached model, the worker starts ComfyUI with `--fast-disk`, which skips the copy of the models in RAM: on a 24 GB GPU, a cold MiniMax H3 Image request (49 GB of models) took 17 instead of 26 to 31 seconds. For models in the image, set `COMFY_ARGS=--fast-disk` yourself.
 
 ### Network volume
 
