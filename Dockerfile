@@ -78,7 +78,7 @@ RUN uv pip install -r /requirements.txt \
     && python -c "import requests, websocket, runpod.serverless.worker; from runpod.serverless.utils import rp_upload; rp_upload.get_boto_client({'endpointUrl': 'https://bucket.s3.us-east-1.amazonaws.com', 'accessId': 'x', 'accessSecret': 'x'})"
 
 COPY src/extra_model_paths.yaml /comfyui/
-COPY src/worker_startup.py /comfyui/custom_nodes/
+COPY src/worker_startup.py src/save_jpeg.py /comfyui/custom_nodes/
 COPY src/comfyui_main.py /
 
 # Custom nodes, models and input files go here

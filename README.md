@@ -72,6 +72,7 @@ Locally, send the same body to `http://localhost:8000/runsync` without the `Auth
 ```
 
 - `type` is `base64`, or `s3_url` when S3 upload is configured. `data` holds the image or the link.
+- For smaller files, replace `SaveImage` in the workflow with `SaveImageJPEG`, a node of this image. It has the same inputs plus `quality` (1 to 100, for example 92). At 92, a 4096x4096 image takes about 6 MB instead of 26 MB.
 - `output.errors` lists problems that did not stop the job, such as one failed upload.
 - Only files that a node saves under its `images` output are returned. Previews and other outputs, such as audio, are skipped. If nothing is left, `output` is `{"status": "success_no_images", "images": []}`.
 - A failed job returns `{"id": "...", "status": "FAILED", "error": "..."}`. Some errors also have a `details` list, for example with the message of the node that failed. The worker sends it to Runpod as `output.details`. The local API drops it, so look in the container log.
