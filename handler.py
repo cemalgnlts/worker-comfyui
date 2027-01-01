@@ -909,13 +909,12 @@ def get_image_data(filename, subfolder, image_type):
         return None
 
 
-def _upload_to_s3(folder, filename, data):
+def _upload_to_s3(path, data):
     """
-    Upload an output file to S3, under a random name.
+    Upload an output file to S3.
 
     Args:
-        folder (str): The folder below BUCKET_ENDPOINT_URL.
-        filename (str): The original filename, used for the extension only.
+        path (str): The folder and name of the file below BUCKET_ENDPOINT_URL.
         data (bytes): The file content.
 
     Returns:
@@ -925,8 +924,7 @@ def _upload_to_s3(folder, filename, data):
         raise RuntimeError(
             "BUCKET_ACCESS_KEY_ID and BUCKET_SECRET_ACCESS_KEY must both be set"
         )
-    extension = os.path.splitext(filename)[1] or ".png"
-    bucket, key = f"{folder}/{uuid.uuid4().hex[:8]}{extension}".split("/", 1)
+    bucket, key = path.split("/", 1)
     location = {"Bucket": bucket, "Key": key}
     content_type = mimetypes.guess_type(key)[0]
     S3_CLIENT.put_object(
@@ -947,12 +945,12 @@ def _open_s3_connection():
         pass
 
 
-def _deliver_output(folder, filename, data):
+def _deliver_output(path, filename, data):
     """
     Turn one output file into a result entry.
 
     Args:
-        folder (str): The folder in which S3 upload stores the file.
+        path (str): Where S3 upload stores the file.
         filename (str): The filename as reported by ComfyUI.
         data (bytes): The file content.
 
@@ -965,7 +963,7 @@ def _deliver_output(folder, filename, data):
 
     try:
         started = time.monotonic()
-        s3_url = _upload_to_s3(folder, filename, data)
+        s3_url = _upload_to_s3(path, data)
         # Without the link: whoever has it can open the file
         print(
             f"worker-comfyui - Uploaded {filename} to S3: {len(data) / 1e6:.2f} MB "
@@ -1021,12 +1019,26 @@ def handler(job, stopped=None):
     return result
 
 
+def _output_paths(folder, filenames):
+    """Return the path at which S3 upload stores each file."""
+    paths = []
+    for filename in filenames:
+        path = f"{folder}/{filename}"
+        # Possible if two nodes save to different subfolders of ComfyUI
+        if path in paths:
+            stem, extension = os.path.splitext(path)
+            path = f"{stem}{uuid.uuid4().hex[:8]}{extension}"
+        paths.append(path)
+    return paths
+
+
 def _deliver_outputs(folder, files, errors):
     """Builds the result of a job from its output files and the errors so far."""
+    paths = _output_paths(folder, [filename for filename, _ in files])
     output_data = []
     with ThreadPoolExecutor(max_workers=8) as pool:
         for entry, error in pool.map(
-            lambda file: _deliver_output(folder, *file), files
+            lambda path, file: _deliver_output(path, *file), paths, files
         ):
             if entry:
                 output_data.append(entry)

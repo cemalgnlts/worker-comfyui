@@ -56,13 +56,13 @@ Locally, send the same body to `http://localhost:8000/runsync` without the `Auth
 | --- | --- | --- |
 | `input.workflow` | yes | The workflow in API format. In ComfyUI, choose `Workflow > Export (API)` and use the content of that file. |
 | `input.images` | no | List of `{"name": "...", "image": "..."}`. `image` is base64, with or without a `data:` prefix. Each image is uploaded to ComfyUI's input folder, so a Load Image node can use its `name`. A repeated name overwrites the earlier image. |
-| `input.outputPath` | no | Folder in which S3 upload stores the images, below `BUCKET_ENDPOINT_URL`, for example `user-42/workflow-7/run-123`. Made of letters, digits, `-`, `_` and `.`. The file names are random. |
+| `input.outputPath` | no | Folder in which S3 upload stores the images, below `BUCKET_ENDPOINT_URL`, for example `user-42/3f0c8a52-6c1e-4f0b-9d2e-8b7a5c4d1e90`. Made of letters, digits, `-`, `_` and `.`. The files keep the names that ComfyUI gives them, so use a new folder for every job: ComfyUI counts from 1 again on every new worker, and a file with the same name is overwritten. |
 | `input.comfy_org_api_key` | no | Comfy.org key for ComfyUI's partner nodes (paid API nodes). Overrides `COMFY_ORG_API_KEY`, which must be set as well: the worker loads these nodes only if it is. |
 
-- With an `outputPath` that is unique for each job, a client still finds the images if a webhook gets lost: it lists the files in that folder.
+- With `outputPath`, a client still finds the images if a webhook gets lost: it lists the files in that folder.
 
   ```json
-  { "input": { "outputPath": "user-42/workflow-7/run-123", "workflow": { } } }
+  { "input": { "outputPath": "3f0c8a52-6c1e-4f0b-9d2e-8b7a5c4d1e90", "workflow": { } } }
   ```
 
 - On a platform without the `input` wrapper, the request body is what `input` holds here: `{ "outputPath": "...", "workflow": { } }`. Pass it to `handler.py` as `handler({"id": job_id, "input": body})`.
@@ -106,7 +106,7 @@ Locally, send the same body to `http://localhost:8000/runsync` without the `Auth
 | `BUCKET_ACCESS_KEY_ID` | none | Access key with `s3:PutObject` and, for the returned links to work, `s3:GetObject`. |
 | `BUCKET_SECRET_ACCESS_KEY` | none | Secret for that key. |
 
-S3 upload needs all three `BUCKET_*` variables. Images are stored as `<outputPath>/<random name>.<extension>`, or without `outputPath` as `<MM-YY>/<job id>/<random name>.<extension>`, and the returned links expire after 7 days. The log shows the size and duration of each upload, but not the link.
+S3 upload needs all three `BUCKET_*` variables. Images are stored in the folder `outputPath` of the request, or else in `<MM-YY>/<job id>`, and the returned links expire after 7 days. The log shows the size and duration of each upload, but not the link.
 
 The GPU is billed during the upload, so keep the bucket close to the workers. With R2, turn on [Local Uploads](https://developers.cloudflare.com/r2/buckets/local-uploads/) in the bucket's settings if they are in different regions. It is free, and in Cloudflare's test, uploads from North America to a bucket in Asia-Pacific took 0.5 instead of 2 seconds. Buckets with a jurisdiction, such as the EU, do not support it.
 
