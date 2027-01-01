@@ -133,9 +133,8 @@ S3_CLIENT = _create_s3_client()
 # Lifetime of the returned links in seconds (7 days, the maximum S3 allows)
 S3_LINK_EXPIRY_S = 604800
 
-# At least two segments: boto3 takes the first one as the bucket name, although it
-# is a folder here, and allows only these characters in it
-OUTPUT_PATH_PATTERN = re.compile(r"[\w-][\w.-]*(/[\w-][\w.-]*)+", re.ASCII)
+# boto3 takes the first folder as the bucket name and allows only these characters
+OUTPUT_PATH_PATTERN = re.compile(r"[\w-][\w.-]*(/[\w-][\w.-]*)*", re.ASCII)
 MAX_OUTPUT_PATH_LENGTH = 255
 
 # ---------------------------------------------------------------------------
@@ -265,6 +264,8 @@ def validate_input(job_input):
             )
 
     output_path = job_input.get("outputPath")
+    if isinstance(output_path, str):
+        output_path = output_path.rstrip("/")
     if output_path is not None and not (
         isinstance(output_path, str)
         and len(output_path) <= MAX_OUTPUT_PATH_LENGTH
@@ -272,8 +273,8 @@ def validate_input(job_input):
     ):
         return (
             None,
-            "'outputPath' must look like 'user-1/run-2': at least two parts of letters, "
-            f"digits, '-', '_' and '.', and at most {MAX_OUTPUT_PATH_LENGTH} characters",
+            "'outputPath' must be a folder like 'user-1/run-2', made of letters, digits, "
+            f"'-', '_' and '.', and at most {MAX_OUTPUT_PATH_LENGTH} characters long",
         )
 
     # Optional: API key for Comfy.org API Nodes, passed per-request
@@ -908,34 +909,13 @@ def get_image_data(filename, subfolder, image_type):
         return None
 
 
-def _output_paths(job_id, output_path, filenames):
+def _upload_to_s3(folder, filename, data):
     """
-    Return the path at which S3 upload stores each output file.
+    Upload an output file to S3, under a random name.
 
     Args:
-        job_id (str): The job ID, used as the folder name if there is no output_path.
-        output_path (str): 'outputPath' of the request, or None.
-        filenames (list): The filenames as reported by ComfyUI.
-    """
-    paths = []
-    for number, filename in enumerate(filenames, 1):
-        extension = os.path.splitext(filename)[1] or ".png"
-        if output_path is None:
-            path = f"{time.strftime('%m-%y')}/{job_id}/{uuid.uuid4().hex[:8]}"
-        else:
-            path = output_path.removesuffix(extension)
-            if len(filenames) > 1:
-                path += f"_{number}"
-        paths.append(path + extension)
-    return paths
-
-
-def _upload_to_s3(path, data):
-    """
-    Upload an output file to S3.
-
-    Args:
-        path (str): The path below BUCKET_ENDPOINT_URL, with the extension.
+        folder (str): The folder below BUCKET_ENDPOINT_URL.
+        filename (str): The original filename, used for the extension only.
         data (bytes): The file content.
 
     Returns:
@@ -945,9 +925,10 @@ def _upload_to_s3(path, data):
         raise RuntimeError(
             "BUCKET_ACCESS_KEY_ID and BUCKET_SECRET_ACCESS_KEY must both be set"
         )
-    bucket, key = path.split("/", 1)
+    extension = os.path.splitext(filename)[1] or ".png"
+    bucket, key = f"{folder}/{uuid.uuid4().hex[:8]}{extension}".split("/", 1)
     location = {"Bucket": bucket, "Key": key}
-    content_type = mimetypes.guess_type(path)[0]
+    content_type = mimetypes.guess_type(key)[0]
     S3_CLIENT.put_object(
         **location, Body=data, ContentType=content_type or "application/octet-stream"
     )
@@ -966,12 +947,12 @@ def _open_s3_connection():
         pass
 
 
-def _deliver_output(path, filename, data):
+def _deliver_output(folder, filename, data):
     """
     Turn one output file into a result entry.
 
     Args:
-        path (str): Where S3 upload stores the file.
+        folder (str): The folder in which S3 upload stores the file.
         filename (str): The filename as reported by ComfyUI.
         data (bytes): The file content.
 
@@ -984,7 +965,7 @@ def _deliver_output(path, filename, data):
 
     try:
         started = time.monotonic()
-        s3_url = _upload_to_s3(path, data)
+        s3_url = _upload_to_s3(folder, filename, data)
         # Without the link: whoever has it can open the file
         print(
             f"worker-comfyui - Uploaded {filename} to S3: {len(data) / 1e6:.2f} MB "
@@ -1033,19 +1014,19 @@ def handler(job, stopped=None):
         refresh_worker = has_errors and not _comfy_server_status()["reachable"]
 
     if "error" not in result and not stopped.is_set():
-        result = _deliver_outputs(job["id"], validated_data["output_path"], **result)
+        folder = validated_data["output_path"] or f"{time.strftime('%m-%y')}/{job['id']}"
+        result = _deliver_outputs(folder, **result)
     if refresh_worker:
         result["refresh_worker"] = True
     return result
 
 
-def _deliver_outputs(job_id, output_path, files, errors):
+def _deliver_outputs(folder, files, errors):
     """Builds the result of a job from its output files and the errors so far."""
-    paths = _output_paths(job_id, output_path, [filename for filename, _ in files])
     output_data = []
     with ThreadPoolExecutor(max_workers=8) as pool:
         for entry, error in pool.map(
-            lambda path, file: _deliver_output(path, *file), paths, files
+            lambda file: _deliver_output(folder, *file), files
         ):
             if entry:
                 output_data.append(entry)

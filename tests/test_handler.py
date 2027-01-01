@@ -466,7 +466,7 @@ class TestReadAhead(unittest.TestCase):
 
 class TestDeliverOutput(unittest.TestCase):
     def test_base64(self):
-        entry, error = handler._deliver_output("a/b.webp", "out.webp", b"data")
+        entry, error = handler._deliver_output("a/b", "out.webp", b"data")
         self.assertIsNone(error)
         self.assertEqual(
             entry, {"filename": "out.webp", "type": "base64", "data": "ZGF0YQ=="}
@@ -478,7 +478,7 @@ class TestDeliverOutput(unittest.TestCase):
         client.generate_presigned_url.return_value = "https://signed"
         log = io.StringIO()
         with patch("handler.S3_CLIENT", client), redirect_stdout(log):
-            entry, error = handler._deliver_output("a/b/c.webp", "out.webp", b"data")
+            entry, error = handler._deliver_output("a/b", "out.webp", b"data")
         self.assertIsNone(error)
         self.assertIn("Uploaded out.webp", log.getvalue())
         self.assertNotIn("https://signed", log.getvalue())
@@ -486,13 +486,14 @@ class TestDeliverOutput(unittest.TestCase):
             entry, {"filename": "out.webp", "type": "s3_url", "data": "https://signed"}
         )
         upload = client.put_object.call_args.kwargs
-        self.assertEqual((upload["Bucket"], upload["Key"]), ("a", "b/c.webp"))
+        self.assertEqual(upload["Bucket"], "a")
+        self.assertRegex(upload["Key"], r"^b/[0-9a-f]{8}\.webp$")
         self.assertEqual((upload["Body"], upload["ContentType"]), (b"data", "image/webp"))
 
     @patch.dict(os.environ, {"BUCKET_ENDPOINT_URL": "https://b.s3.eu-west-1.amazonaws.com"})
     def test_s3_without_keys_is_an_error(self):
         with patch("handler.S3_CLIENT", None):
-            entry, error = handler._deliver_output("a/b.webp", "out.webp", b"data")
+            entry, error = handler._deliver_output("a/b", "out.webp", b"data")
         self.assertIsNone(entry)
         self.assertIn("BUCKET_ACCESS_KEY_ID", error)
 
@@ -515,58 +516,46 @@ class TestDeliverOutput(unittest.TestCase):
         client = handler._create_s3_client()
         client.meta.events.register("before-send.s3", answer)
         with patch("handler.S3_CLIENT", client):
-            link = handler._upload_to_s3("user/run.png", b"data")
+            link = handler._upload_to_s3("user/run", "out.png", b"data")
         self.assertEqual(len(sent), 1)
         self.assertNotIn("Expect", sent[0].headers)
-        file = "https://bucket.account.r2.cloudflarestorage.com/user/run.png"
-        self.assertEqual(sent[0].url, file)
-        self.assertEqual(link.split("?")[0], file)
+        folder = "https://bucket.account.r2.cloudflarestorage.com/user/run/"
+        self.assertTrue(sent[0].url.startswith(folder))
+        self.assertEqual(link.split("?")[0], sent[0].url)
 
 
 class TestOutputPath(unittest.TestCase):
-    def test_file_is_stored_exactly_there(self):
-        for output_path in ("user/flow/run", "user/flow/run.jpg"):
-            self.assertEqual(
-                handler._output_paths("job", output_path, ["h3_00001_.jpg"]),
-                ["user/flow/run.jpg"],
-            )
+    @patch.dict(os.environ, {"BUCKET_ENDPOINT_URL": "https://account.r2.cloudflarestorage.com/outputs"})
+    def test_folder_of_the_uploads(self):
+        default = rf"{time.strftime('%m-%y')}/job"
+        for fields, folder in (
+            ({"outputPath": "user/flow/run"}, "user/flow/run"),
+            ({"outputPath": "user/"}, "user"),
+            ({"outputPath": None}, default),
+            ({}, default),
+        ):
+            client = MagicMock()
+            files = [("x_1.jpg", b"data"), ("x_2.jpg", b"data")]
+            with patch("handler.S3_CLIENT", client), patch(
+                "handler._run_workflow", return_value={"files": files, "errors": []}
+            ):
+                handler.handler({"id": "job", "input": {"workflow": {}, **fields}})
+            paths = {
+                f"{call.kwargs['Bucket']}/{call.kwargs['Key']}"
+                for call in client.put_object.call_args_list
+            }
+            self.assertEqual(len(paths), 2)
+            for path in paths:
+                self.assertRegex(path, rf"^{folder}/[0-9a-f]{{8}}\.jpg$")
 
-    def test_several_files_are_numbered(self):
-        self.assertEqual(
-            handler._output_paths("job", "user/run", ["a.jpg", "b.jpg", "c.png"]),
-            ["user/run_1.jpg", "user/run_2.jpg", "user/run_3.png"],
-        )
-
-    def test_without_it_the_path_is_the_month_and_the_job(self):
-        paths = handler._output_paths("job", None, ["a.webp", "b.webp"])
-        for path in paths:
-            self.assertRegex(path, r"^\d\d-\d\d/job/[0-9a-f]{8}\.webp$")
-        self.assertEqual(len(set(paths)), 2)
-
-    def test_only_paths_that_can_be_stored_are_accepted(self):
-        for output_path in ("a/b", "User_1/flow-2/3f2a.v1", None):
-            data, error = handler.validate_input({"workflow": {}, "outputPath": output_path})
-            self.assertIsNone(error)
-            self.assertEqual(data["output_path"], output_path)
+    def test_invalid_folders_are_rejected(self):
         for output_path in (
-            "", "run", "/a/b", "a/b/", "a//b", "a/../b", "../a", "a/.b", "a b/c",
-            "a@b.c/d", "kullanıcı/run", "a/b\n", "a/" + "b" * 254, 5, ["a/b"],
+            "", "/", "/a/b", "a//b", "a/../b", "../a", "a/.b", "a b/c", "a@b.c/d",
+            "kullanıcı/run", "a/b\n", "a" * 256, 5, ["a/b"],
         ):
             data, error = handler.validate_input({"workflow": {}, "outputPath": output_path})
             self.assertIsNone(data, output_path)
             self.assertIn("outputPath", error)
-
-    @patch.dict(os.environ, {"BUCKET_ENDPOINT_URL": "https://account.r2.cloudflarestorage.com/outputs"})
-    def test_handler_uses_the_path_of_the_request(self):
-        client = MagicMock()
-        body = {"workflow": {}, "outputPath": "user/flow/run"}
-        with patch("handler.S3_CLIENT", client), patch(
-            "handler._run_workflow", return_value={"files": [("x.jpg", b"data")], "errors": []}
-        ):
-            result = handler.handler({"id": "job", "input": body})
-        self.assertEqual(result["images"][0]["type"], "s3_url")
-        upload = client.put_object.call_args.kwargs
-        self.assertEqual((upload["Bucket"], upload["Key"]), ("user", "flow/run.jpg"))
 
 
 class TestConcurrentHandler(unittest.TestCase):
@@ -583,7 +572,7 @@ class TestConcurrentHandler(unittest.TestCase):
             running.pop()
             return {"files": [(data["workflow"], b"data")], "errors": []}
 
-        def deliver(path, filename, data):
+        def deliver(folder, filename, data):
             self.assertTrue(both_started.wait(5))
             return {"filename": filename}, None
 
