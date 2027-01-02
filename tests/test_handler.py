@@ -11,6 +11,7 @@ import threading
 import time
 from contextlib import redirect_stdout
 
+import requests
 import websocket
 from botocore.awsrequest import AWSResponse
 
@@ -184,7 +185,7 @@ class TestUploadImages(unittest.TestCase):
         test_image_data = base64.b64encode(b"Test Image Data").decode("utf-8")
         images = [{"name": "test_image.png", "image": test_image_data}]
 
-        responses = handler.upload_images(images)
+        responses = handler.upload_images(images, handler._read_images(images))
         self.assertEqual(responses["status"], "success")
 
     @patch("handler.requests.post")
@@ -199,8 +200,145 @@ class TestUploadImages(unittest.TestCase):
         test_image_data = base64.b64encode(b"Test Image Data").decode("utf-8")
         images = [{"name": "test_image.png", "image": test_image_data}]
 
-        responses = handler.upload_images(images)
+        responses = handler.upload_images(images, handler._read_images(images))
         self.assertEqual(responses["status"], "error")
+
+
+def _response(status, *chunks):
+    """What requests.get(stream=True) returns."""
+    response = MagicMock(status_code=status)
+    response.__enter__.return_value = response
+    response.raw.read1.side_effect = [*chunks, b""]
+    return response
+
+
+class TestImageUrls(unittest.TestCase):
+    URL = "https://files.example/references/abc-00?until=1&token=SECRET"
+
+    def _upload(self, answers, images=None):
+        """Returns the result, everything printed, and the mocks of GET and POST."""
+        log = io.StringIO()
+        images = images or [{"name": "abc-00.jpg", "image": self.URL}]
+        with patch("handler.requests.get", side_effect=answers) as get, patch(
+            "handler.requests.post"
+        ) as post, patch("handler.time.sleep"), redirect_stdout(log):
+            result = handler.upload_images(images, handler._read_images(images))
+        return result, log.getvalue(), get, post
+
+    def test_url_is_downloaded_and_uploaded(self):
+        result, log, get, post = self._upload([_response(200, b"jp", b"eg")])
+        self.assertEqual(result["status"], "success")
+        get.assert_called_once_with(
+            self.URL, timeout=(5, 10), allow_redirects=False, stream=True
+        )
+        name, data, _ = post.call_args.kwargs["files"]["image"]
+        self.assertEqual((name, data.read()), ("abc-00.jpg", b"jpeg"))
+        self.assertNotIn("SECRET", log)
+
+    def test_failed_download_is_an_error_without_the_url(self):
+        gone = requests.ConnectionError(f"Max retries exceeded with url: {self.URL}")
+        for answers, calls, reason in (
+            ([_response(403)], 1, "status 403"),
+            ([_response(404)], 1, "status 404"),
+            ([_response(302)], 1, "status 302"),
+            ([_response(200)], 1, "empty file"),
+            ([_response(429)] * 3, 3, "status 429"),
+            ([_response(503)] * 3, 3, "status 503"),
+            ([gone] * 3, 3, "ConnectionError"),
+            ([requests.ReadTimeout(self.URL)] * 3, 3, "ReadTimeout"),
+            ([ValueError(self.URL)] * 3, 3, "ValueError"),
+        ):
+            result, log, get, post = self._upload(answers)
+            self.assertEqual(
+                (result["status"], result["details"]),
+                ("error", [f"Error downloading abc-00.jpg: {reason}"]),
+            )
+            self.assertEqual(get.call_count, calls)
+            post.assert_not_called()
+            self.assertNotIn("SECRET", log)
+            self.assertNotIn("files.example", log)
+
+    def test_all_images_are_downloaded_at_the_same_time(self):
+        together = threading.Barrier(5, timeout=5)
+
+        def get(url, **kwargs):
+            together.wait()
+            return _response(200, b"jp", b"eg")
+
+        result, *_ = self._upload(get, [{"name": str(i), "image": self.URL} for i in range(5)])
+        self.assertEqual(result["status"], "success")
+
+    def test_endless_or_huge_downloads_are_given_up(self):
+        for limit, reason in (("TOTAL_S", "not finished after 0 s"), ("MAX_MB", "larger than 0 MB")):
+            endless = _response(200)
+            endless.raw.read1.side_effect = None
+            endless.raw.read1.return_value = b"x"
+            with patch(f"handler.DOWNLOAD_{limit}", 0):
+                result, log, get, post = self._upload([endless])
+            self.assertEqual(result["details"], [f"Error downloading abc-00.jpg: {reason}"])
+            self.assertEqual(get.call_count, 1)
+            post.assert_not_called()
+
+    def test_other_urls_are_not_taken_for_base64(self):
+        for url in ("http://files.example/a?token=SECRET", "HTTPS://files.example/a", " https://a"):
+            result, log, get, post = self._upload([], [{"name": "a.jpg", "image": url}])
+            self.assertEqual(
+                result["details"], ["Error downloading a.jpg: only https:// URLs are supported"]
+            )
+            post.assert_not_called()
+
+    def test_download_starts_while_another_job_uses_comfyui(self):
+        requested = threading.Event()
+
+        def get(url, **kwargs):
+            requested.set()
+            return _response(200, b"jp", b"eg")
+
+        body = {"workflow": {}, "images": [{"name": "a.jpg", "image": self.URL}]}
+        with patch("handler.requests.get", get), patch(
+            "handler._run_workflow", return_value={"files": [], "errors": []}
+        ) as run:
+            job = threading.Thread(target=handler.handler, args=({"id": "j", "input": body},))
+            with handler.COMFY_LOCK:
+                job.start()
+                self.assertTrue(requested.wait(5))
+                run.assert_not_called()
+            job.join(5)
+            run.assert_called_once()
+
+    def test_second_attempt_can_succeed(self):
+        for first in (requests.ConnectionError(self.URL), _response(500)):
+            result, log, get, post = self._upload(
+                [first, _response(200, b"jp", b"eg")]
+            )
+            self.assertEqual(result["status"], "success")
+
+    def test_urls_and_base64_keep_their_names(self):
+        encoded = base64.b64encode(b"png").decode()
+        result, log, get, post = self._upload(
+            [_response(200, b"jp", b"eg")],
+            [
+                {"name": "a.png", "image": encoded},
+                {"name": "b.jpg", "image": self.URL},
+                {"name": "c.png", "image": f"data:image/png;base64,{encoded}"},
+            ],
+        )
+        uploads = [call.kwargs["files"]["image"] for call in post.call_args_list]
+        self.assertEqual(
+            [(name, data.read()) for name, data, _ in uploads],
+            [("a.png", b"png"), ("b.jpg", b"jpeg"), ("c.png", b"png")],
+        )
+
+    @patch("handler._comfy_server_status", return_value={"reachable": True})
+    @patch("handler.queue_workflow")
+    @patch("handler.check_server", return_value=True)
+    def test_job_fails_before_it_reaches_comfyui(self, mock_check, mock_queue, mock_status):
+        images = [{"name": "abc-00.jpg", "image": self.URL}]
+        with patch("handler.requests.get", return_value=_response(403)):
+            result = handler.handler({"id": "j", "input": {"workflow": {}, "images": images}})
+        self.assertEqual(result["details"], ["Error downloading abc-00.jpg: status 403"])
+        self.assertNotIn("SECRET", str(result))
+        mock_queue.assert_not_called()
 
 
 class TestGetAvailableModels(unittest.TestCase):
@@ -513,6 +651,8 @@ class TestDeliverOutput(unittest.TestCase):
             return AWSResponse(request.url, 200, {}, MagicMock(stream=lambda: iter(())))
 
         client = handler._create_s3_client()
+        config = client.meta.config
+        self.assertEqual((config.connect_timeout, config.read_timeout), (5, 20))
         client.meta.events.register("before-send.s3", answer)
         with patch("handler.S3_CLIENT", client):
             link = handler._upload_to_s3("user/run/out.png", b"data")

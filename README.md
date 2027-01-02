@@ -55,7 +55,7 @@ Locally, send the same body to `http://localhost:8000/runsync` without the `Auth
 | Field | Required | Description |
 | --- | --- | --- |
 | `input.workflow` | yes | The workflow in API format. In ComfyUI, choose `Workflow > Export (API)` and use the content of that file. |
-| `input.images` | no | List of `{"name": "...", "image": "..."}`. `image` is base64, with or without a `data:` prefix. Each image is uploaded to ComfyUI's input folder, so a Load Image node can use its `name`. A repeated name overwrites the earlier image. |
+| `input.images` | no | List of `{"name": "...", "image": "..."}`. `image` is base64, with or without a `data:` prefix, or an `https://` URL from which the worker downloads the image. Each image is uploaded to ComfyUI's input folder, so a Load Image node can use its `name`. A repeated name overwrites the earlier image. |
 | `input.outputPath` | no | Folder in which S3 upload stores the images, below `BUCKET_ENDPOINT_URL`, for example `user-42/3f0c8a52-6c1e-4f0b-9d2e-8b7a5c4d1e90`. Made of letters, digits, `-`, `_` and `.`. The files keep the names that ComfyUI gives them, so use a new folder for every job: ComfyUI counts from 1 again on every new worker, and a file with the same name is overwritten. |
 | `input.comfy_org_api_key` | no | Comfy.org key for ComfyUI's partner nodes (paid API nodes). Overrides `COMFY_ORG_API_KEY`, which must be set as well: the worker loads these nodes only if it is. |
 
@@ -66,7 +66,8 @@ Locally, send the same body to `http://localhost:8000/runsync` without the `Auth
   ```
 
 - On a platform without the `input` wrapper, the request body is what `input` holds here: `{ "outputPath": "...", "workflow": { } }`. Pass it to `handler.py` as `handler({"id": job_id, "input": body})`.
-- Runpod limits the request payload to 10 MB for `/run` and 20 MB for `/runsync`. Base64 input images count towards that. For large results, use S3 upload.
+- Runpod limits the request payload to 10 MB for `/run` and 20 MB for `/runsync`. Base64 input images count towards that, so pass large ones as a URL. For large results, use S3 upload.
+- All image URLs are downloaded at the same time, with up to three attempts each. The job fails if one of them does not answer with status 200, is larger than 100 MB, or has not arrived after 45 seconds. Redirects are not followed. The URL is never logged, so it can contain a token. The worker opens any `https://` URL it gets, so send only URLs that your own backend creates, not ones that your users type in.
 - Before queueing, the worker checks the model and image files named in the workflow's most common loader nodes and reports all missing ones in a single error.
 
 ### Output

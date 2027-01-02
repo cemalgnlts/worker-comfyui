@@ -28,6 +28,8 @@ from network_volume import (
 # Logging setup
 # ---------------------------------------------------------------------------
 logging.basicConfig(level=logging.INFO)
+# Its warnings can contain the URL of an input image, which is secret
+logging.getLogger("urllib3").setLevel(logging.ERROR)
 
 # Time to wait between API check attempts in milliseconds
 COMFY_API_AVAILABLE_INTERVAL_MS = int(
@@ -115,15 +117,36 @@ MAX_LISTED_MODELS = 15
 
 def _create_s3_client():
     """Return an S3 client, or None if S3 upload is off or a key is missing."""
-    if not os.environ.get("BUCKET_ENDPOINT_URL"):
+    url = os.environ.get("BUCKET_ENDPOINT_URL")
+    key_id = os.environ.get("BUCKET_ACCESS_KEY_ID")
+    secret = os.environ.get("BUCKET_SECRET_ACCESS_KEY")
+    if not (url and key_id and secret):
         return None
-    client = rp_upload.get_boto_client()[0]
-    if client:
-        from botocore.handlers import add_expect_header
 
-        # With this header, boto3 waits for the server's go-ahead before it sends
-        # the file, which costs an extra round trip per upload
-        client.meta.events.unregister("before-call.s3", add_expect_header)
+    import boto3
+    from botocore.config import Config
+    from botocore.handlers import add_expect_header
+
+    client = boto3.client(
+        "s3",
+        endpoint_url=url,
+        aws_access_key_id=key_id,
+        aws_secret_access_key=secret,
+        region_name=rp_upload.extract_region_from_url(url),
+        config=Config(
+            signature_version="s3v4",
+            # The GPU is billed during an upload. By default, boto3 would wait for 60
+            # seconds on a connection that stalls before it tries again.
+            connect_timeout=5,
+            read_timeout=20,
+            retries={"mode": "standard", "total_max_attempts": 5},
+            # Not every S3-compatible service accepts the checksums that boto3 adds
+            request_checksum_calculation="when_required",
+        ),
+    )
+    # With this header, boto3 waits for the server's go-ahead before it sends the
+    # file, which costs an extra round trip per upload
+    client.meta.events.unregister("before-call.s3", add_expect_header)
     return client
 
 
@@ -132,6 +155,13 @@ def _create_s3_client():
 S3_CLIENT = _create_s3_client()
 # Lifetime of the returned links in seconds (7 days, the maximum S3 allows)
 S3_LINK_EXPIRY_S = 604800
+
+# Limits for downloading an input image. The GPU is billed meanwhile, so a connection
+# that stalls is given up early and tried again.
+DOWNLOAD_ATTEMPTS = 3
+DOWNLOAD_TIMEOUT_S = (5, 10)  # connecting, and waiting for more data
+DOWNLOAD_TOTAL_S = 45
+DOWNLOAD_MAX_MB = 100  # ComfyUI does not accept larger uploads by default
 
 # boto3 takes the first folder as the bucket name and allows only these characters
 OUTPUT_PATH_PATTERN = re.compile(r"[\w-][\w.-]*(/[\w-][\w.-]*)*", re.ASCII)
@@ -427,12 +457,79 @@ def read_ahead_models(workflow, stop):
         )
 
 
-def upload_images(images):
+class ImageDownloadError(Exception):
+    """Says why an input image could not be downloaded, without its URL."""
+
+
+def _download_image(name, url):
     """
-    Upload a list of base64 encoded images to the ComfyUI server using the /upload/image endpoint.
+    Return the content of an https URL.
+
+    The URL can contain a secret, and so can the text of an exception. Neither may
+    get into the log or into an error message.
+    """
+    started = time.monotonic()
+    deadline = started + DOWNLOAD_TOTAL_S
+    for attempt in range(DOWNLOAD_ATTEMPTS):
+        time.sleep(attempt)
+        if attempt and time.monotonic() > deadline:
+            break
+        try:
+            with requests.get(
+                url, timeout=DOWNLOAD_TIMEOUT_S, allow_redirects=False, stream=True
+            ) as response:
+                status = response.status_code
+                content = bytearray()
+                # read1 returns whatever has arrived, so the limits are checked in time
+                while status == 200 and (
+                    chunk := response.raw.read1(1 << 20, decode_content=True)
+                ):
+                    content += chunk
+                    if len(content) > DOWNLOAD_MAX_MB * 1e6:
+                        raise ImageDownloadError(f"larger than {DOWNLOAD_MAX_MB} MB")
+                    if time.monotonic() > deadline:
+                        raise ImageDownloadError(f"not finished after {DOWNLOAD_TOTAL_S} s")
+        except ImageDownloadError:
+            raise
+        except Exception as e:
+            problem = type(e).__name__
+            continue
+        if content:
+            print(
+                f"worker-comfyui - Downloaded {name}: {len(content) / 1e6:.2f} MB "
+                f"in {time.monotonic() - started:.2f}s"
+            )
+            return content
+        problem = "empty file" if status == 200 else f"status {status}"
+        if status < 500 and status != 429:
+            break
+    raise ImageDownloadError(problem)
+
+
+def _image_content(image):
+    """Return the bytes of an input image, which is base64 or an https URL."""
+    source = image["image"]
+    if source.startswith("https://"):
+        return _download_image(image["name"], source)
+    if "://" in source[:10]:
+        raise ImageDownloadError("only https:// URLs are supported")
+    # Without the prefix of a data URI
+    return base64.b64decode(source.split(",", 1)[-1])
+
+
+def _read_images(images):
+    """Read all input images at the same time. Returns a finished future for each."""
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        return [pool.submit(_image_content, image) for image in images or ()]
+
+
+def upload_images(images, contents):
+    """
+    Upload a list of images to the ComfyUI server using the /upload/image endpoint.
 
     Args:
-        images (list): A list of dictionaries, each containing the 'name' of the image and the 'image' as a base64 encoded string.
+        images (list): A list of dictionaries, each containing the 'name' of the image and the 'image' as a base64 encoded string or an https URL.
+        contents (list): The result of `_read_images` for these images.
 
     Returns:
         dict: A dictionary indicating success or error.
@@ -445,21 +542,10 @@ def upload_images(images):
 
     print(f"worker-comfyui - Uploading {len(images)} image(s)...")
 
-    for image in images:
+    for image, content in zip(images, contents):
         try:
             name = image["name"]
-            image_data_uri = image["image"]  # Get the full string (might have prefix)
-
-            # --- Strip Data URI prefix if present ---
-            if "," in image_data_uri:
-                # Find the comma and take everything after it
-                base64_data = image_data_uri.split(",", 1)[1]
-            else:
-                # Assume it's already pure base64
-                base64_data = image_data_uri
-            # --- End strip ---
-
-            blob = base64.b64decode(base64_data)  # Decode the cleaned data
+            blob = content.result()
 
             # Prepare the form data
             files = {
@@ -476,6 +562,10 @@ def upload_images(images):
             responses.append(f"Successfully uploaded {name}")
             print(f"worker-comfyui - Successfully uploaded {name}")
 
+        except ImageDownloadError as e:
+            error_msg = f"Error downloading {name}: {e}"
+            print(f"worker-comfyui - {error_msg}")
+            upload_errors.append(error_msg)
         except base64.binascii.Error as e:
             error_msg = f"Error decoding base64 for {image.get('name', 'unknown')}: {e}"
             print(f"worker-comfyui - {error_msg}")
@@ -1002,6 +1092,8 @@ def handler(job, stopped=None):
         return {"error": error_message}
 
     stopped = stopped or threading.Event()
+    # Not under the lock: another job can use ComfyUI during a download
+    validated_data["image_contents"] = _read_images(validated_data["images"])
     with COMFY_LOCK:
         if stopped.is_set():
             return {}
@@ -1100,7 +1192,7 @@ def _run_workflow(validated_data, stopped):
 
     # Upload input images if they exist
     if input_images:
-        upload_result = upload_images(input_images)
+        upload_result = upload_images(input_images, validated_data["image_contents"])
         if upload_result["status"] == "error":
             # Return upload errors
             return {
